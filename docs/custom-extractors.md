@@ -61,13 +61,21 @@ what a docset is bound to, so the class can move or be renamed without
 touching any docset, and one class can run under several names with different
 options.
 
-A name is 1-40 lowercase letters, digits and single underscores, starting
-with a letter or digit (`contract`, `acme_contract`, `contract_v2`, `2024_contract`). A `.` would make TOML
-read the name as nesting, and `-`, `.` and `__` cannot appear in the
-`DGML_EXTRACTORS__<NAME>__<KEY>` environment variable. A name that breaks the
-rule is refused with `EXTRACTOR_CONFIG_INVALID` in the config and
-`INVALID_ARGUMENT` when a docset is bound to it; the message suggests a fixed
-name where one exists (`try 'acme_contract'`).
+A name follows the same rule as a File or DocSet id: 3 to 40 characters using
+only lowercase letters, digits, hyphens and underscores, and starting with a
+letter or digit (`contract`, `acme_contract`, `acme-contract`, `2024_contract`).
+It also has no double underscore and no underscore at the end.
+A name that breaks the rule is refused with `EXTRACTOR_CONFIG_INVALID` in the
+config and `INVALID_ARGUMENT` when a docset is bound to it; the message
+suggests a fixed name where one exists (`try 'acme-contract'`).
+
+A `.` is not allowed because TOML reads it as nesting. Uppercase is not
+allowed because the `DGML_EXTRACTORS__<NAME>__<KEY>` environment override
+ignores case. A name with `-` can be overridden from the environment only
+when a process sets the variable (`env`, a container's environment,
+`os.environ`): a shell cannot `export` a variable whose name has `-`. A
+double underscore and an underscore at the end are not allowed because `__`
+separates the levels of the variable's name.
 
 ### Binding a docset
 
@@ -260,9 +268,9 @@ The output is validated before anything else touches it; a failure is
 
 1. It is an `ExtractorOutput` whose `values` is a JSON-serializable dict.
 2. The tree follows the vocabulary strictly: root keys are schema roots, a
-   field is a dict, a container a dict, a collection a list, a choice one of
-   its alternatives, and an unknown key is an error. An empty tree, or roots
-   set to `null`, is a legal "nothing found".
+   field is a dict, a container a dict, a collection a list of dicts, a
+   choice one of its alternatives, and an unknown key is an error. An empty
+   tree, or roots set to `null`, is a legal "nothing found".
 3. Each leaf: `text` is a string; `value`, if present, a string; `method` one
    of `calculated`, `inferred`, `defaulted`; `inputs` a non-empty list of
    non-empty strings; `evidence` a list of `{text, locations}`.
@@ -376,13 +384,14 @@ JSON surface, and never configure handlers or levels.
 
 | Message | Cause |
 | --- | --- |
-| `extractor name … must be 1-40 lowercase letters, …` | The table name or the `--extractor` value breaks the naming rule; use the suggested name. |
+| `extractor name … is not well formed: it must be 3 to 40 characters …` | The table name or the `--extractor` value breaks the naming rule; use the suggested name. |
 | `docset … is bound to extractor '…', which this workspace's config does not define` | Add an `[extractors.<name>]` table, or unbind the docset with `dgml docset update <docset_id> --clear-extractor`. |
 | `extractor provider must be a dotted path` | `provider` has no `:`. Use `module.path:ClassName`. |
 | `could not import extractor module …` | The module is not importable by the interpreter running `dgml`. |
 | `… is not a ValueExtractor subclass` | The path resolved to something else. |
 | `… resolved to abstract class …` | The class misses `parse_config`, `__init__` or `extract`. |
 | `….parse_config must return an ExtractorConfig` | Your `parse_config` validated but did not `return config`. |
+| `….parse_config raised <Type>: …` | Your `parse_config` raised that exception. |
 | `'extractors.<name>': unknown fields in 'extractors' for provider …` | An option not in `config_fields`. |
 | `extractor … failed: extractor output is invalid (N problems): …` | See "What dgml checks"; each problem names its path. |
 | `extractor … failed: <Type>: …` | The extractor raised that exception, with no fallback. |

@@ -836,8 +836,8 @@ uv run dgml extraction extract "$ds" "$fid" | jq '{mode, tool_calls, field_count
 #    A docset bound to a custom extractor (a class defined as
 #    [extractors.<name>] in config.toml, see docs/custom-extractors.md) is
 #    extracted with that class instead of dgml's own pipeline. Bind it by name
-#    (lowercase letters, digits, single underscores), and unbind with
-#    --clear-extractor:
+#    (the docset id grammar, with no double underscore and no underscore at
+#    the end), and unbind with --clear-extractor:
 uv run dgml docset update "$ds" --extractor contract | jq .extractor
 #    The extract payload then has `extractor`: the name of the extractor whose
 #    values were written, or null when it failed and the file went through

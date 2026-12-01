@@ -21,6 +21,7 @@ import json
 import logging
 import sys
 import threading
+import uuid
 from collections.abc import Iterator, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -188,6 +189,16 @@ class ForgetfulExtractor(FakeExtractor):
         return None  # type: ignore[return-value]  # validates, forgets to return
 
 
+class RaisingParse(FakeExtractor):
+    name: ClassVar[str] = "raising"
+    config_fields: ClassVar[frozenset[str]] = frozenset({"timeout"})
+
+    @classmethod
+    def parse_config(cls, config: ExtractorConfig) -> ExtractorConfig:
+        config.options["timeout"]  # a required option, read without a check
+        return config
+
+
 class CrashingInit(FakeExtractor):
     name: ClassVar[str] = "crashing"
 
@@ -331,6 +342,7 @@ def test_load_config_resolves_and_validates_eagerly(workspace: Workspace, fake: 
         ({"provider": f"{__name__}:NotAnExtractor"}, "not a ValueExtractor subclass"),
         ({"provider": f"{__name__}:HalfExtractor"}, "abstract class"),
         ({"provider": f"{__name__}:ForgetfulExtractor"}, "must return an ExtractorConfig"),
+        ({"provider": f"{__name__}:RaisingParse"}, "parse_config raised KeyError: 'timeout'"),
         ({"provider": f"{__name__}:FakeExtractor", "typo": 1}, "unknown fields"),
         ({"provider": f"{__name__}:FakeExtractor", "mode": "weird"}, "'mode' must be"),
         ({"provider": f"{__name__}:FakeExtractor", "fallback": "yes"}, f"{NAME}.fallback"),
@@ -342,7 +354,7 @@ def test_load_config_resolves_and_validates_eagerly(workspace: Workspace, fake: 
 def test_load_config_rejects(
     workspace: Workspace, monkeypatch: pytest.MonkeyPatch, section: Any, match: str
 ) -> None:
-    for cls in (NotAnExtractor, HalfExtractor, ForgetfulExtractor, FakeExtractor):
+    for cls in (NotAnExtractor, HalfExtractor, ForgetfulExtractor, RaisingParse, FakeExtractor):
         install(monkeypatch, cls)
     write_config(
         workspace,
@@ -396,14 +408,19 @@ def test_an_unused_broken_definition_still_fails_every_extraction(
     ("name", "suggestion"),
     [
         ("Contract", "'contract'"),
-        ("acme.contract", "'acme_contract'"),
-        ("acme-contract", "'acme_contract'"),
+        ("acme.contract", "'acme-contract'"),
+        ("Acme..Contract", "'acme-contract'"),
+        ("123E4567-E89B-42D3-A456-426614174000", "'123e4567-e89b-42d3-a456-426614174000'"),
         ("a__b", "'a_b'"),
+        ("abc_", "'abc'"),
+        ("Acme__Contract_", "'acme_contract'"),
+        ("ab_", None),
+        ("ab", None),
         ("", None),
-        ("_x", "'x'"),
-        ("x_", "'x'"),
-        ("2024-contract", "'2024_contract'"),
-        ("1.5", "'1_5'"),
+        ("_x", None),
+        ("-x", None),
+        ("a b", None),
+        ("a/b", None),
         ("x" * 41, None),
     ],
 )
@@ -412,7 +429,7 @@ def test_extractor_names_are_checked_with_a_suggested_fix(
 ) -> None:
     with pytest.raises(InvalidArgument) as exc:
         check_extractor_name(name)
-    assert "lowercase letters, digits and single underscores" in str(exc.value)
+    assert "3 to 40 characters using only lowercase letters" in str(exc.value)
     if suggestion is None:
         assert "try" not in str(exc.value)
     else:
@@ -424,17 +441,19 @@ def test_extractor_names_are_checked_with_a_suggested_fix(
     [
         "contract",
         "acme_contract",
+        "acme-contract",
         "contract_v2",
-        "a",
         "x" * 40,
         "2contract",
-        "2024_contract",
         "123",
-        "1",
+        "a_b",
+        "a_-_b",
+        "abc-",
+        "123e4567-e89b-42d3-a456-426614174000",
     ],
 )
 def test_valid_extractor_names(name: str) -> None:
-    """A leading digit and an all-digit name are fine, as for a File or DocSet id."""
+    """The File and DocSet id grammar, with no ``__`` and no trailing ``_``."""
     assert check_extractor_name(name) == name
 
 
@@ -446,8 +465,31 @@ def test_a_bad_name_in_config_is_a_config_error(workspace: Workspace, fake: str)
             "extractors": {"Acme-Contract": {"provider": fake}},
         },
     )
-    with pytest.raises(ExtractorConfigInvalid, match="try 'acme_contract'"):
+    with pytest.raises(ExtractorConfigInvalid, match="try 'acme-contract'"):
         load_extractor_configs(workspace)
+
+
+def test_a_uuid_names_an_extractor_end_to_end(
+    workspace: Workspace, fake: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A UUID is a bare TOML key, binds a docset, and takes an env override set
+    by a process (a shell cannot ``export`` a variable name with ``-``)."""
+    name = str(uuid.uuid4())
+    write_config(
+        workspace,
+        {
+            "grounded": {"values_model": DEFAULT_VALUES_MODEL, "schema_model": "s"},
+            "extractors": {name: {"provider": fake}},
+        },
+    )
+    assert f"[extractors.{name}]" in workspace.config_path.read_text(encoding="utf-8")
+    monkeypatch.setenv(f"DGML_EXTRACTORS__{name}__MAX_CONCURRENCY", "7")
+    assert load_extractor_configs(workspace)[name].max_concurrency == 7
+    fid = "f1aaaaaaaaaa"
+    ds_id = _seed(workspace, fid, bind=None)
+    DocSetStore(workspace).update(ds_id, extractor=name)
+    with patch("litellm.completion", side_effect=AssertionError("no model call expected")):
+        assert extract_file(workspace, ds_id, fid).extractor == name
 
 
 def test_env_var_overrides_one_key_of_a_named_extractor(
@@ -623,7 +665,7 @@ def test_binding_checks_the_name_and_warns_about_an_undefined_one(
         },
     )
     store = DocSetStore(workspace)
-    with pytest.raises(InvalidArgument, match="try 'acme_contract'"):
+    with pytest.raises(InvalidArgument, match="try 'acme-contract'"):
         store.create("Bad", extractor="acme.contract")
     assert store.list_all() == []  # nothing written
     with caplog.at_level(logging.WARNING, logger="dgml_core"):
@@ -742,7 +784,7 @@ namespace docset = "http://www.dgml.io/acme/contracts#"
 
 Contract =
   element docset:Contract {
-    (text | VendorName | LineItems | Kind)*
+    (text | VendorName | LineItems | Kind | Tags)*
   }
 
 VendorName =
@@ -773,6 +815,16 @@ UnitPrice =
 Kind =
   element docset:Kind {
     ( "a" | "b" )
+  }
+
+Tags =
+  element docset:Tags {
+    Tag*
+  }
+
+Tag =
+  element docset:Tag {
+    text
   }
 """
 
@@ -834,6 +886,12 @@ def test_validate_accepts_a_good_tree_and_nothing_found() -> None:
         (lambda t: t["Contract"].__setitem__("VendorName", "Acme"), "Contract.VendorName: a field"),
         (lambda t: t["Contract"].__setitem__("LineItems", {}), "Contract.LineItems: a collection"),
         (lambda t: t["Contract"]["LineItems"].append("x"), "Contract.LineItems[1]: an entry"),
+        (lambda t: t["Contract"]["LineItems"].append(None), "Contract.LineItems[1]: an entry"),
+        (
+            lambda t: t["Contract"].__setitem__("Tags", [None, {"text": "x"}]),
+            "Contract.Tags[0]: an entry",
+        ),
+        (lambda t: t["Contract"].__setitem__("Tags", ["x"]), "Contract.Tags[0]: a field"),
         (lambda t: t["Contract"]["VendorName"].__setitem__("text", 3), "Contract.VendorName.text"),
         (
             lambda t: t["Contract"]["VendorName"].__setitem__("value", 3),
@@ -1187,6 +1245,30 @@ def test_fallback_on_raise_runs_the_phases_and_logs_once(
         f"extractor {NAME} failed" in fallback_lines[0].getMessage()
         and "RuntimeError: boom" in fallback_lines[0].getMessage()
     )
+
+
+class SchemaEditingExtractor(FakeExtractor):
+    """Edits the request's schema and vocabulary in place, then fails."""
+
+    name: ClassVar[str] = "schema_editing"
+
+    def extract(self, request: ExtractionRequest) -> ExtractorOutput:
+        request.schema["properties"].clear()
+        request.vocab.roots.clear()
+        raise RuntimeError("boom")
+
+
+def test_the_fallback_uses_the_docsets_schema_whatever_the_extractor_did_to_its_copy(
+    workspace: Workspace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    provider = install(monkeypatch, SchemaEditingExtractor)
+    fid = "f1aaaaaaaaaa"
+    ds_id = _seed(workspace, fid)
+    with patch("litellm.completion", return_value=_phase1(_PHASE1_VALUES)) as completion:
+        result = extract_values(workspace, ds_id, fid, config=_config(provider))
+    tools = json.dumps(completion.call_args.kwargs["tools"])
+    assert '"title"' in tools
+    assert result.values["title"]["text"] == "Hello world"
 
 
 def test_a_different_error_class_warns_again(

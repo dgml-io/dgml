@@ -711,10 +711,11 @@ existing DocSet is left untouched) and with `INVALID_ARGUMENT` if the id is malf
 `--extractor NAME` (on `create` and `update`) binds the DocSet to the
 [custom extractor](custom-extractors.md) defined as `[extractors.NAME]` in the
 config: its files are extracted with that extractor instead of dgml's own
-pipeline. `update --clear-extractor` removes the binding. NAME is 1-40
-lowercase letters, digits and single underscores, starting with a letter or
-digit;
-another name is `INVALID_ARGUMENT`, with nothing written, and the message
+pipeline. `update --clear-extractor` removes the binding. NAME follows the
+DocSet id rule (3 to 40 lowercase letters, digits, hyphens and underscores,
+starting with a letter or digit), with no double underscore and no underscore
+at the end; another name is
+`INVALID_ARGUMENT`, with nothing written, and the message
 suggests a fixed name where one exists. The name is not checked against the
 config, since machines that share a docstore can configure different
 extractors: a name this workspace's config does not define is bound with a

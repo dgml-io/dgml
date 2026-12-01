@@ -320,7 +320,7 @@ _REQUIRED_TOOL_CHOICE_REJECTED: set[tuple[str, str | None, str | None]] = set()
 #: model (every file of the docset takes it) and logged at INFO per file.
 _WARNED_PERMISSIVE_SCHEMA: set[str] = set()
 
-# ``(provider, error class)`` pairs whose extractor fallback was already
+# ``(extractor name, error class)`` pairs whose extractor fallback was already
 # announced this process by the single-file driver (``extract_values``, which
 # the CLI's bulk loops call once per file): WARNING the first time, INFO after.
 # The multi-file drivers summarize per run instead (see ``_log_fallbacks``).
@@ -1171,10 +1171,10 @@ class ExtractionResult:
     failed run carries the same docs on its error instead (see
     :class:`~dgml_core.errors.DgmlError`), ``None`` there when unbuilt.
 
-    ``extractor`` is the provider path of the custom extractor whose values
-    these are, and ``None`` when dgml's own pipeline produced them, including
-    after a fallback. ``model`` is then the extractor's reported model (or its
-    provider path) rather than the values model.
+    ``extractor`` is the name of the custom extractor whose values these are,
+    and ``None`` when dgml's own pipeline produced them, including after a
+    fallback. ``model`` is then the extractor's reported model (or its provider
+    path) rather than the values model.
     """
 
     values: dict[str, Any]
@@ -1596,10 +1596,12 @@ class _FileExtraction:
                 file_id=self.file_id,
                 page_count=page_count,
                 schema_rnc=self.rnc_schema,
-                schema=self.schema,
+                # Copies: an extractor may edit them, and dgml validates its
+                # output and builds the fallback's request from its own.
+                schema=copy.deepcopy(self.schema),
                 guidance=self.guidance,
                 original_filename=self.file_record.original_filename,
-                vocab=self.vocab,
+                vocab=copy.deepcopy(self.vocab),
                 _ws=self.workspace,
             )
         return self._request

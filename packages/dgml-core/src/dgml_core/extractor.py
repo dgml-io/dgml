@@ -81,6 +81,7 @@ from .errors import (
     FileNotFound,
     InvalidArgument,
 )
+from .ids import RECORD_ID_SHAPE, is_record_id
 from .models_config import ConfigSection, Credentials
 from .provider import ProviderConfigFields, import_provider_class
 from .usage import _USAGE_FIELDS
@@ -101,13 +102,6 @@ _WARNED_UNSET_KEY_ENV: set[tuple[str, Provider, str]] = set()
 #: Files extracted concurrently by the default :meth:`ValueExtractor.extract_many`
 #: under ``--batch``; an extractor's ``max_concurrency`` overrides it.
 DEFAULT_EXTRACTOR_CONCURRENCY = 5
-
-#: An extractor name: lowercase letters, digits and single underscores, starting
-#: with a letter or digit, as a File or DocSet id may. No ``.`` (TOML would read
-#: it as nesting), no ``-`` (not valid in an env var name), no ``__`` (the
-#: env-var nesting delimiter).
-EXTRACTOR_NAME_PATTERN = re.compile(r"[a-z0-9]+(?:_[a-z0-9]+)*")
-EXTRACTOR_NAME_MAX = 40
 
 #: Section keys dgml parses itself; they never reach ``parse_config``.
 UNIVERSAL_EXTRACTOR_FIELDS = frozenset({"provider", "fallback", "max_concurrency"})
@@ -264,7 +258,7 @@ class ValueExtractor(ProviderConfigFields, ABC):
     """
 
     config_fields: ClassVar[frozenset[str]] = frozenset()
-    config_section: ClassVar[str] = "extractors"
+    config_section: ClassVar[str] = ConfigSection.EXTRACTORS
     config_error: ClassVar[type[DgmlError]] = ExtractorConfigInvalid
     verifies_boxes: ClassVar[bool] = False
     api_key_providers: ClassVar[frozenset[Provider]] = frozenset()
@@ -356,31 +350,31 @@ def _check_api_key_providers(cls: type[ValueExtractor]) -> None:
 def check_extractor_name(name: Any, *, error: type[DgmlError] = InvalidArgument) -> str:
     """Return *name* if it is a valid extractor name, else raise *error*.
 
-    The rule: 1 to :data:`EXTRACTOR_NAME_MAX` characters of lowercase letters,
-    digits and single underscores, starting with a letter or digit
-    (:data:`EXTRACTOR_NAME_PATTERN`). The message suggests a fixed name when
-    lowercasing and turning each run of ``.``, ``-`` and ``_`` into one ``_``
-    gives a valid one."""
-    if (
-        isinstance(name, str)
-        and len(name) <= EXTRACTOR_NAME_MAX
-        and EXTRACTOR_NAME_PATTERN.fullmatch(name)
-    ):
+    The rule is the File and DocSet id grammar (:data:`~dgml_core.ids.RECORD_ID_SHAPE`)
+    with no ``__`` and no ``_`` at the end. It keeps out ``.``, which TOML reads
+    as nesting, and uppercase, which would collide in the case-insensitive
+    ``DGML_EXTRACTORS__<NAME>__<KEY>`` env override. ``__`` separates the levels
+    of that variable's name, so a name with ``__`` or a trailing ``_`` would be
+    split in the wrong place. The message suggests a fixed name when lowercasing,
+    turning each run of ``.`` into ``-``, each run of ``_`` into one ``_`` and
+    dropping ``_`` from the end gives a valid one."""
+    if isinstance(name, str) and _is_extractor_name(name):
         return name
-    rule = (
-        f"must be 1-{EXTRACTOR_NAME_MAX} lowercase letters, digits and single underscores, "
-        "starting with a letter or digit"
-    )
     suggestion = ""
     if isinstance(name, str):
-        fixed = re.sub(r"[-._]+", "_", name.strip().lower()).strip("_")
-        if (
-            fixed != name
-            and len(fixed) <= EXTRACTOR_NAME_MAX
-            and EXTRACTOR_NAME_PATTERN.fullmatch(fixed)
-        ):
+        fixed = re.sub(r"\.+", "-", name.strip().lower())
+        fixed = re.sub(r"_+", "_", fixed).rstrip("_")
+        if fixed != name and _is_extractor_name(fixed):
             suggestion = f" (try {fixed!r})"
-    raise error(f"extractor name {name!r} {rule}{suggestion}")
+    raise error(
+        f"extractor name {name!r} is not well formed: it must be {RECORD_ID_SHAPE}, "
+        f"with no double underscore and no underscore at the end{suggestion}"
+    )
+
+
+def _is_extractor_name(name: str) -> bool:
+    """Whether *name* is a record id with no ``__`` and no trailing ``_``."""
+    return is_record_id(name) and "__" not in name and not name.endswith("_")
 
 
 def load_extractor_configs(
@@ -456,9 +450,18 @@ def _load_one_extractor(name: str, table: Any) -> ExtractorConfig:
 def _run_parse_config(cls: type[ValueExtractor], config: ExtractorConfig) -> ExtractorConfig:
     """Reject unknown option keys, run ``cls.parse_config`` and check what it
     returned (a ``parse_config`` that forgets ``return config`` yields ``None``).
-    The name is dgml's, so a ``parse_config`` that builds a fresh config keeps it."""
+    Whatever ``parse_config`` raises that is not a DGML error becomes an
+    :class:`ExtractorConfigInvalid`. The name is dgml's, so a ``parse_config``
+    that builds a fresh config keeps it."""
     cls._check_no_extra_fields(config.options)
-    parsed = cls.parse_config(config)
+    try:
+        parsed = cls.parse_config(config)
+    except DgmlError:
+        raise
+    except Exception as exc:
+        raise ExtractorConfigInvalid(
+            f"{cls._describe()!r}.parse_config raised {type(exc).__name__}: {exc}"
+        ) from exc
     if not isinstance(parsed, ExtractorConfig):
         raise ExtractorConfigInvalid(
             f"{cls._describe()!r}.parse_config must return an ExtractorConfig, got "
@@ -618,7 +621,8 @@ def vocabulary_problems(values: dict[str, Any], vocab: Vocabulary) -> list[str]:
                 return
             item = tag.item
             for i, entry in enumerate(value):
-                if item is not None and item.kind == "field":
+                # ``None`` is "nothing found" for a whole tag, never an entry.
+                if entry is not None and item is not None and item.kind == "field":
                     check_tag(item, entry, path + (i,))
                 elif isinstance(entry, dict):
                     check_children(tag.children, entry, path + (i,))

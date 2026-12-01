@@ -86,7 +86,8 @@ class ProviderConfigFields:
         unknown = set(options) - cls.config_fields
         if unknown:
             raise cls.config_error(
-                f"unknown fields in {cls.config_section!r} for provider {cls._describe()!r}: "
+                f"unknown fields in {str(cls.config_section)!r} for provider "
+                f"{cls._describe()!r}: "
                 f"{sorted(unknown)}. Allowed: {sorted(cls.config_fields)}"
             )
 

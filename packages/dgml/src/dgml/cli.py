@@ -245,10 +245,11 @@ _DEBUG_HELP = (
 )
 _EXTRACTOR_FLAG_HELP = (
     "Bind the DocSet to the custom extractor defined as [extractors.NAME] in config.toml: "
-    "its files are extracted with that extractor instead of dgml's own pipeline. NAME is "
-    "1-40 lowercase letters, digits and single underscores, starting with a letter or digit "
-    "(INVALID_ARGUMENT otherwise). A name the config does not define is accepted with a "
-    "warning; extracting fails with EXTRACTOR_NOT_CONFIGURED until it is defined."
+    "its files are extracted with that extractor instead of dgml's own pipeline. NAME takes "
+    f"the DocSet id grammar, {RECORD_ID_SHAPE}, with no double underscore and no "
+    "underscore at the end (INVALID_ARGUMENT otherwise). A name the config does not define "
+    "is accepted with a warning; extracting fails with EXTRACTOR_NOT_CONFIGURED until it is "
+    "defined."
 )
 
 

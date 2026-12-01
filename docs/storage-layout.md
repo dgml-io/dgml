@@ -741,9 +741,10 @@ max_concurrency = 5
 model = "my-model"
 ```
 
-The name is 1-40 lowercase letters, digits and single underscores, starting
-with a letter or digit. Every table is checked when the config is loaded, whether a
-DocSet uses it or not.
+The name follows the File and DocSet id rule (3 to 40 lowercase letters,
+digits, hyphens and underscores, starting with a letter or digit), with no
+double underscore and no underscore at the end. Every table is checked when
+the config is loaded, whether a DocSet uses it or not.
 
 Field rules:
 

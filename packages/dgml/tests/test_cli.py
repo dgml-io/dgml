@@ -6441,7 +6441,7 @@ def test_docset_binds_and_unbinds_a_custom_extractor(
 
     assert main(_ws_args(ws) + ["docset", "create", "--name", "Bad", "--extractor", "a.b"]) == 1
     err = _read_stderr(capsys)["error"]
-    assert err["code"] == "INVALID_ARGUMENT" and "try 'a_b'" in err["message"]
+    assert err["code"] == "INVALID_ARGUMENT" and "try 'a-b'" in err["message"]
     assert main(_ws_args(ws) + ["docset", "list"]) == 0
     assert len(_read_stdout(capsys)["docsets"]) == 2
 
