@@ -550,6 +550,16 @@ extract). `--debug` also writes a value extraction's per-file
 add-file`, auto-classifying `file add`, `cluster`, and `extraction extract`.
 Coverage summaries still print on stderr under `--verbose` regardless.
 
+**`--time-limit` bounds a whole command.** When the command runs under an outer
+limit (a container function, a CI step, your own tool timeout), pass a global
+`--time-limit` a little below it — `uv run dgml --time-limit 13m extraction
+extract "$ds" --all` under a 15-minute limit. Every model call then gets only
+the time left, and once it runs out the command stops with
+`TIME_LIMIT_EXCEEDED` (exit 1) rather than being killed mid-request with the
+provider still billing. Files finished before it keep what they wrote
+(`cluster --skip-existing` picks up from there), and a `--batch` job stopped
+this way resumes with `dgml batch resume`.
+
 **Parallelism.** `--max-parallel-calls` transcribes that many documents
 concurrently (windows *within* a document stay serial, since each window
 sees the previous window's tail). The calls are network-bound, so threads

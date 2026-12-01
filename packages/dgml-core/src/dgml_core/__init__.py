@@ -102,6 +102,7 @@ from .errors import (
     StyleConfigInvalid,
     TextExtractionConfigInvalid,
     TextExtractionFailed,
+    TimeLimitExceeded,
     UnsupportedFileType,
     ValuesExtractionFailed,
     ValuesNotFound,
@@ -176,6 +177,7 @@ from .storage_service import (
     StorageConfig,
 )
 from .text_extraction import TextMode
+from .time_limits import time_limit, time_remaining
 from .utils import page_image_key, read_page_image
 from .workspace_config import WorkspaceIdentity
 from .workspace_create import CreateWorkspaceResult, create_workspace
@@ -419,6 +421,7 @@ __all__ = [
     "TextExtractionConfigInvalid",
     "TextExtractionFailed",
     "TextMode",
+    "TimeLimitExceeded",
     "UnsupportedFileType",
     "ValuesExtractionFailed",
     "ValuesNotFound",
@@ -487,6 +490,8 @@ __all__ = [
     "slice_pages",
     "stamp_schema_version",
     "storage_fingerprint",
+    "time_limit",
+    "time_remaining",
     "unlock_job",
     "verify_attestation_dir",
     "verify_bundle",

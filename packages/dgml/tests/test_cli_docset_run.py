@@ -714,6 +714,9 @@ def test_run_pass_through_matches_the_step_parsers() -> None:
         "format",
         "verbose",
         "debug",
+        # Global, and covers every step: they run in-process inside main()'s
+        # time limit, so there is nothing to pass down.
+        "time_limit",
         "docset_id",
         "file_ids",
         "all",
