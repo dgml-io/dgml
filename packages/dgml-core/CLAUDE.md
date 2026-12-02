@@ -146,11 +146,16 @@ able to choose what runs). It replaces the three LLM phases of
 extractor: the built-in pipeline is not one, it is what runs for a docset bound
 to none and what a run falls back to (`fallback = true`).
 
-`load_grounded_config` loads every table (`load_extractor_configs`: name rule,
-class import, `parse_config`, used or not) into `GroundedConfig.extractors`,
-with each one's `[models]` key pairs for the providers its class lists in
-`api_key_providers` (`GroundedConfig.provider_credentials`, by name; pairs no
-class lists are not read). That config is workspace-wide: `for_docset(ws,
+`load_grounded_config` loads every table (`load_extractor_configs`: name rule
+and dgml's own keys, used or not) into `GroundedConfig.extractors`, with the
+raw `[models]` section (`GroundedConfig.models`). It does **not** import the
+class: `make_extractor` (via `_construct_extractor`) imports it, runs
+`parse_config`, and `GroundedConfig.credentials_for` reads the `[models]` key
+pairs of the providers the class lists in `api_key_providers` (pairs no class
+lists are not read), all when a docset bound to it is extracted. So a broken
+extractor module fails only its own docsets; any exception at import becomes
+`ExtractorConfigInvalid`, and `take_output` never falls back from that or from
+`ModelsConfigInvalid`. That config is workspace-wide: `for_docset(ws,
 docset_id)` narrows it, setting `GroundedConfig.extractor` to the docset's
 definition (or raising `ExtractorNotConfigured`), and every per-file run
 (`_FileExtraction`) narrows itself, so the code downstream reads one

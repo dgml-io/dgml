@@ -1654,10 +1654,14 @@ also writes: the values model when the fallback ran, whatever its outcome,
 and `null` when the extractor failed and no fallback ran, since no model ran.
 `--no-extractor-fallback` fails such a file instead, with the
 extractor's error (`EXTRACTOR_FAILED` or `EXTRACTOR_OUTPUT_INVALID`); it is
-`INVALID_ARGUMENT` when the DocSet is bound to no extractor. A broken
-`[extractors.<name>]` table, used by this DocSet or not, is
-`EXTRACTOR_CONFIG_INVALID`, and a binding the config does not define is
-`EXTRACTOR_NOT_CONFIGURED`, both before any file is read.
+`INVALID_ARGUMENT` when the DocSet is bound to no extractor. A malformed
+`[extractors.<name>]` table (its name, `provider`, `fallback` or
+`max_concurrency`), used by this DocSet or not, is `EXTRACTOR_CONFIG_INVALID`,
+and a binding the config does not define is `EXTRACTOR_NOT_CONFIGURED`, both
+before any file is read. The DocSet's own extractor class is imported, and its
+options checked, when its files are extracted: a module that will not import
+or options it rejects fail those files with `EXTRACTOR_CONFIG_INVALID`, never
+falling back, and leave DocSets bound to other extractors (or none) alone.
 
 `--values-model` overrides `grounded.values_model` for this call. A model's
 credentials move with it, so the override takes none of
@@ -3548,7 +3552,7 @@ envelope). **Hard** = emitted as the stderr `error` envelope with exit `1`;
 | `SCHEMA_GENERATION_FAILED` | hard | The schema-generation LLM call failed or returned a non-object. |
 | `VALUES_EXTRACTION_FAILED` | hard | The value-extraction pipeline failed. |
 | `EXTRACTOR_NOT_CONFIGURED` | hard / soft | The DocSet is bound to a custom extractor name that no `[extractors.<name>]` table in the config defines. Raised before the file is read; never falls back. Soft (in `extraction.error`) on the auto-extract paths. |
-| `EXTRACTOR_CONFIG_INVALID` | hard | An `[extractors.<name>]` table is malformed or has a bad name, or names a class that cannot be resolved, is not a `ValueExtractor`, or rejects its options. Every table is checked, used or not. Raised before any file is read; never falls back. |
+| `EXTRACTOR_CONFIG_INVALID` | hard | An `[extractors.<name>]` table is malformed or has a bad name, or names a class that cannot be resolved, is not a `ValueExtractor`, or rejects its options. A malformed table is reported for every table, used or not, before any file is read; a class or option problem is reported when a DocSet bound to that extractor is extracted, for its files only. Never falls back. |
 | `EXTRACTOR_FAILED` | hard / soft | The custom extractor raised and its `fallback` is off (or `--no-extractor-fallback` was passed); with fallback on, the file is extracted by dgml's own pipeline and the payload's `extractor` is `null`. Soft in `extraction.error` on auto-extraction. |
 | `EXTRACTOR_OUTPUT_INVALID` | hard / soft | The custom extractor returned a tree that fails validation (the message lists the problems with their paths); same fallback rule as `EXTRACTOR_FAILED`. |
 | `CHAIN_CONFIG` | hard | A chain config is missing/invalid, or `dgml chain add/remove` hit a bad/built-in chain. |

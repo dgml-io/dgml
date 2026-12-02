@@ -276,8 +276,8 @@ class ValueExtractor(ProviderConfigFields, ABC):
     def parse_config(cls, config: ExtractorConfig) -> ExtractorConfig:
         """Validate ``config.options`` and return the config (or a normalized
         copy). Raise :class:`~dgml_core.errors.ExtractorConfigInvalid` for a
-        missing or malformed option. Pure: it runs at config load and again at
-        construction."""
+        missing or malformed option. Pure: it runs each time the extractor is
+        constructed, not at config load."""
 
     @abstractmethod
     def __init__(self, config: ExtractorConfig) -> None:
@@ -316,12 +316,38 @@ def resolve_extractor_class(provider: str) -> type[ValueExtractor]:
     """Import the :class:`ValueExtractor` subclass named by the dotted *provider*.
     Raises :class:`ExtractorConfigInvalid` for a malformed path, an import
     failure, a class that is not an :class:`ValueExtractor`, an abstract one, or
-    an ``api_key_providers`` that is not a collection of known providers."""
-    cls: type[ValueExtractor] = import_provider_class(
-        provider, ValueExtractor, kind="extractor", error=ExtractorConfigInvalid
-    )
+    an ``api_key_providers`` that is not a collection of known providers.
+
+    Whatever the module raises while it is imported is reported the same way,
+    not only an :class:`ImportError`: a ``SyntaxError``, ``NameError`` or an SDK
+    failing at import is a broken extractor, not an internal error."""
+    try:
+        cls: type[ValueExtractor] = import_provider_class(
+            provider, ValueExtractor, kind="extractor", error=ExtractorConfigInvalid
+        )
+    except DgmlError:
+        raise
+    except Exception as exc:
+        raise ExtractorConfigInvalid(
+            f"importing extractor provider {provider!r} raised {type(exc).__name__}: {exc}"
+        ) from exc
     _check_api_key_providers(cls)
     return cls
+
+
+def extractor_class(config: ExtractorConfig) -> type[ValueExtractor]:
+    """:func:`resolve_extractor_class` for *config*, its errors prefixed with
+    the table they are about. The class is imported here, when an extraction
+    first needs it, never at config load."""
+    try:
+        return resolve_extractor_class(config.provider)
+    except ExtractorConfigInvalid as exc:
+        raise ExtractorConfigInvalid(f"{_table_of(config)}: {exc}") from exc
+
+
+def _table_of(config: ExtractorConfig) -> str:
+    """``'extractors.<name>'``, for messages; the provider when unnamed."""
+    return f"'extractors.{config.name}'" if config.name else repr(config.provider)
 
 
 def _check_api_key_providers(cls: type[ValueExtractor]) -> None:
@@ -384,10 +410,14 @@ def load_extractor_configs(
     when there are none. *merged* is the workspace's merged config when the
     caller already read it.
 
-    Every definition is checked now, used or not: the name, dgml's own keys,
-    the class import and its ``parse_config``. So a broken table fails before
-    any file is read, for every docset. Raises :class:`ExtractorConfigInvalid`,
-    each message starting with the table it is about.
+    Only what dgml owns is checked here, for every table: the name, the
+    ``provider`` string's presence, ``fallback`` and ``max_concurrency``. The
+    class is not imported and its ``parse_config`` does not run:
+    :func:`make_extractor` does both when a docset bound to the extractor is
+    extracted. So a broken extractor module fails the docsets bound to it, not
+    every value extraction in the workspace. Raises
+    :class:`ExtractorConfigInvalid`, each message starting with the table it
+    is about.
     """
     if merged is None:
         merged = load_merged_config(workspace)
@@ -405,8 +435,9 @@ def load_extractor_configs(
 
 
 def _load_one_extractor(name: str, table: Any) -> ExtractorConfig:
-    """One ``[extractors.<name>]`` table, checked and passed through its class's
-    ``parse_config``."""
+    """One ``[extractors.<name>]`` table, its universal keys checked. Its class
+    is neither imported nor asked to parse its options (see
+    :func:`load_extractor_configs`)."""
     where = f"extractors.{name}"
     if not isinstance(table, dict):
         # The type, never the value: an option written straight under
@@ -434,17 +465,13 @@ def _load_one_extractor(name: str, table: Any) -> ExtractorConfig:
             f"'{where}.max_concurrency' must be a positive integer (got {raw_concurrency!r})"
         )
     options = {k: v for k, v in table.items() if k not in UNIVERSAL_EXTRACTOR_FIELDS}
-    config = ExtractorConfig(
+    return ExtractorConfig(
         provider=provider,
         name=name,
         fallback=fallback,
         max_concurrency=raw_concurrency,
         options=options,
     )
-    try:
-        return _run_parse_config(resolve_extractor_class(provider), config)
-    except ExtractorConfigInvalid as exc:
-        raise ExtractorConfigInvalid(f"'{where}': {exc}") from exc
 
 
 def _run_parse_config(cls: type[ValueExtractor], config: ExtractorConfig) -> ExtractorConfig:
@@ -475,9 +502,10 @@ def _run_parse_config(cls: type[ValueExtractor], config: ExtractorConfig) -> Ext
 def make_extractor(
     config: ExtractorConfig, *, credentials: Mapping[Provider, Credentials] | None = None
 ) -> ValueExtractor:
-    """Construct the extractor *config* names: resolve the class, re-run
-    ``parse_config``, then ``__init__``. What the constructor raises is the
-    extractor's failure, not a config error.
+    """Construct the extractor *config* names: import the class, run
+    ``parse_config``, then ``__init__``. The import and ``parse_config`` raise
+    :class:`ExtractorConfigInvalid` (prefixed with the table); what the
+    constructor raises is the extractor's failure, not a config error.
 
     *credentials* are the ``[models]`` provider pairs (``(api_key, api_key_env)``
     per provider, as :func:`~dgml_core.models_config.provider_keys` reads them).
@@ -486,8 +514,11 @@ def make_extractor(
     environment now) into ``config.api_keys``, replacing what it held; other
     providers' keys are not passed. Without *credentials*, ``config.api_keys``
     is passed as given."""
-    cls = resolve_extractor_class(config.provider)
-    parsed = _run_parse_config(cls, config)
+    cls = extractor_class(config)
+    try:
+        parsed = _run_parse_config(cls, config)
+    except ExtractorConfigInvalid as exc:
+        raise ExtractorConfigInvalid(f"{_table_of(config)}: {exc}") from exc
     if credentials is not None:
         parsed = replace(parsed, api_keys=_resolve_api_keys(cls, parsed.label, credentials))
     return cls(parsed)

@@ -560,8 +560,10 @@ class ValuesExtractionFailed(DgmlError):
 class ExtractorConfigInvalid(DgmlError):
     """An ``[extractors.<name>]`` config table is malformed, has a bad name, or
     names a class that cannot be imported, is not a
-    :class:`~dgml_core.extractor.ValueExtractor`, or rejects its options. Raised
-    at config load; never falls back."""
+    :class:`~dgml_core.extractor.ValueExtractor`, or rejects its options. A
+    malformed table is raised at config load, for every table; a class or
+    option problem when a docset bound to the extractor is extracted (the class
+    is imported then, not at load). Never falls back."""
 
     code = "EXTRACTOR_CONFIG_INVALID"
 

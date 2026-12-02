@@ -307,7 +307,7 @@ def test_no_section_means_no_extractors(workspace: Workspace) -> None:
     assert load_extractor_configs(workspace) == {}
 
 
-def test_load_config_resolves_and_validates_eagerly(workspace: Workspace, fake: str) -> None:
+def test_load_config_reads_every_table(workspace: Workspace, fake: str) -> None:
     write_config(
         workspace,
         {
@@ -336,26 +336,14 @@ def test_load_config_resolves_and_validates_eagerly(workspace: Workspace, fake: 
     [
         ({"provider": ""}, f"extractors.{NAME}.provider"),
         ({"provider": 3}, f"extractors.{NAME}.provider"),
-        ({"provider": "nodots"}, "dotted path"),
-        ({"provider": "no.such.module:Thing"}, "could not import"),
-        ({"provider": f"{__name__}:NoSuchClass"}, "has no attribute"),
-        ({"provider": f"{__name__}:NotAnExtractor"}, "not a ValueExtractor subclass"),
-        ({"provider": f"{__name__}:HalfExtractor"}, "abstract class"),
-        ({"provider": f"{__name__}:ForgetfulExtractor"}, "must return an ExtractorConfig"),
-        ({"provider": f"{__name__}:RaisingParse"}, "parse_config raised KeyError: 'timeout'"),
-        ({"provider": f"{__name__}:FakeExtractor", "typo": 1}, "unknown fields"),
-        ({"provider": f"{__name__}:FakeExtractor", "mode": "weird"}, "'mode' must be"),
         ({"provider": f"{__name__}:FakeExtractor", "fallback": "yes"}, f"{NAME}.fallback"),
         ({"provider": f"{__name__}:FakeExtractor", "max_concurrency": 0}, "max_concurrency"),
         ({"provider": f"{__name__}:FakeExtractor", "max_concurrency": True}, "max_concurrency"),
         ("not a table", "must be a table"),
     ],
 )
-def test_load_config_rejects(
-    workspace: Workspace, monkeypatch: pytest.MonkeyPatch, section: Any, match: str
-) -> None:
-    for cls in (NotAnExtractor, HalfExtractor, ForgetfulExtractor, RaisingParse, FakeExtractor):
-        install(monkeypatch, cls)
+def test_load_config_rejects(workspace: Workspace, section: Any, match: str) -> None:
+    """dgml's own keys are checked at load, for every table."""
     write_config(
         workspace,
         {"grounded": {"values_model": "m", "schema_model": "s"}, "extractors": {NAME: section}},
@@ -366,6 +354,45 @@ def test_load_config_rejects(
     # A config error reaches every extraction caller through the grounded loader.
     with pytest.raises(ExtractorConfigInvalid):
         load_grounded_config(workspace)
+
+
+@pytest.mark.parametrize(
+    ("section", "match"),
+    [
+        ({"provider": "nodots"}, "dotted path"),
+        ({"provider": "no.such.module:Thing"}, "could not import"),
+        ({"provider": f"{__name__}:NoSuchClass"}, "has no attribute"),
+        ({"provider": f"{__name__}:NotAnExtractor"}, "not a ValueExtractor subclass"),
+        ({"provider": f"{__name__}:HalfExtractor"}, "abstract class"),
+        ({"provider": f"{__name__}:ForgetfulExtractor"}, "must return an ExtractorConfig"),
+        ({"provider": f"{__name__}:RaisingParse"}, "parse_config raised KeyError: 'timeout'"),
+        ({"provider": f"{__name__}:FakeExtractor", "typo": 1}, "unknown fields"),
+        ({"provider": f"{__name__}:FakeExtractor", "mode": "weird"}, "'mode' must be"),
+    ],
+)
+def test_class_problems_fail_at_construction_not_load(
+    workspace: Workspace, monkeypatch: pytest.MonkeyPatch, section: Any, match: str
+) -> None:
+    """The class is imported and its ``parse_config`` run only when the
+    extractor is built for a docset bound to it; the load does neither. The
+    extraction then fails with the config error, never falling back."""
+    for cls in (NotAnExtractor, HalfExtractor, ForgetfulExtractor, RaisingParse, FakeExtractor):
+        install(monkeypatch, cls)
+    write_config(
+        workspace,
+        {"grounded": {"values_model": "m", "schema_model": "s"}, "extractors": {NAME: section}},
+    )
+    configs = load_extractor_configs(workspace)
+    with pytest.raises(ExtractorConfigInvalid, match=match) as exc:
+        make_extractor(configs[NAME])
+    assert f"extractors.{NAME}" in str(exc.value)  # every message names the table
+    fid = "f1aaaaaaaaaa"
+    ds_id = _seed(workspace, fid)  # bound to NAME, fallback = true
+    with (
+        patch("litellm.completion", side_effect=AssertionError("no fallback expected")),
+        pytest.raises(ExtractorConfigInvalid, match=match),
+    ):
+        extract_file(workspace, ds_id, fid)
 
 
 def test_a_flat_extractors_table_never_echoes_an_option_value(workspace: Workspace) -> None:
@@ -384,20 +411,43 @@ def test_a_flat_extractors_table_never_echoes_an_option_value(workspace: Workspa
     assert "sk-live-secret" not in str(exc.value)
 
 
-def test_an_unused_broken_definition_still_fails_every_extraction(
-    workspace: Workspace, fake: str
+_BROKEN_MODULES = {
+    "no.such:Nope": None,  # not importable at all
+    "dgml_test_broken_syntax:Nope": "def broken(:\n",
+    "dgml_test_broken_name:Nope": "undefined_name\n",
+    "dgml_test_broken_runtime:Nope": "raise RuntimeError('sdk refused to load')\n",
+}
+
+
+@pytest.mark.parametrize("provider", sorted(_BROKEN_MODULES))
+def test_a_broken_module_fails_only_the_docsets_bound_to_it(
+    workspace: Workspace,
+    fake: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    provider: str,
 ) -> None:
-    """Every definition is checked at load, used or not, so a broken one
-    fails extraction from a docset that uses dgml's own pipeline too."""
+    """A module that fails to import, whatever it raises, fails the docsets
+    bound to it with EXTRACTOR_CONFIG_INVALID, and nothing else: the class is
+    imported when a bound docset is extracted, not at config load."""
+    source = _BROKEN_MODULES[provider]
+    if source is not None:
+        module = provider.partition(":")[0]
+        (tmp_path / "mods").mkdir()
+        (tmp_path / "mods" / f"{module}.py").write_text(source, encoding="utf-8")
+        monkeypatch.syspath_prepend(str(tmp_path / "mods"))
+        monkeypatch.delitem(sys.modules, module, raising=False)
     write_config(
         workspace,
         {
             "grounded": {"values_model": "m", "schema_model": "s"},
-            "extractors": {NAME: {"provider": fake}, "broken": {"provider": "no.such:Nope"}},
+            "extractors": {NAME: {"provider": fake}, "broken": {"provider": provider}},
         },
     )
     fid = "f1aaaaaaaaaa"
-    ds_id = _seed(workspace, fid, bind=None)
+    ds_id = _seed(workspace, fid)  # bound to the working extractor
+    assert extract_file(workspace, ds_id, fid).extractor == NAME
+    _bind(workspace, ds_id, "broken")
     with pytest.raises(ExtractorConfigInvalid, match=r"extractors\.broken"):
         extract_file(workspace, ds_id, fid)
     block = auto_extract(workspace, ds_id, fid)
@@ -514,7 +564,7 @@ def test_callers_that_never_extract_skip_a_broken_section(workspace: Workspace) 
         workspace,
         {
             "grounded": {"values_model": "m", "schema_model": "s", "schema_api_key": "sk-schema"},
-            "extractors": {NAME: {"provider": "no.such.module:Nope"}},
+            "extractors": {NAME: {"provider": ""}},
         },
     )
     with pytest.raises(ExtractorConfigInvalid):
@@ -2264,20 +2314,29 @@ def test_malformed_key_of_a_provider_the_extractor_never_uses_is_not_read(
         openai_api_key_env="OPENAI_KEY",
     )
     config = load_grounded_config(workspace)
-    assert dict(config.provider_credentials) == {NAME: {Provider.ANTHROPIC: (_ANTHROPIC_KEY, None)}}
+    assert dict(config.credentials_for(config.extractors[NAME])) == {
+        Provider.ANTHROPIC: (_ANTHROPIC_KEY, None)
+    }
     fid = "f1aaaaaaaaaa"
     ds_id = _seed(workspace, fid)
     assert extract_values(workspace, ds_id, fid, config=config).extractor == NAME
 
 
-def test_malformed_key_of_a_provider_the_extractor_uses_fails_at_load(
+def test_malformed_key_of_a_provider_the_extractor_uses_fails_its_extraction(
     workspace: Workspace, keyed: str
 ) -> None:
+    """Read when the extractor is built, not at load; never a fallback."""
     _write_keyed_config(
         workspace, keyed, anthropic_api_key=_ANTHROPIC_KEY, anthropic_api_key_env="MY_KEY"
     )
-    with pytest.raises(ModelsConfigInvalid, match=r"models\.anthropic_api_key"):
-        load_grounded_config(workspace)
+    config = load_grounded_config(workspace)
+    fid = "f1aaaaaaaaaa"
+    ds_id = _seed(workspace, fid)
+    with (
+        patch("litellm.completion", side_effect=AssertionError("no fallback expected")),
+        pytest.raises(ModelsConfigInvalid, match=r"models\.anthropic_api_key"),
+    ):
+        extract_values(workspace, ds_id, fid, config=config)
 
 
 def test_no_configured_key_is_none_not_an_error(workspace: Workspace, keyed: str) -> None:
@@ -2360,7 +2419,7 @@ def test_make_extractor_without_credentials_keeps_the_given_keys(keyed: str) -> 
         (frozenset({3}), "must be a set of providers"),
     ],
 )
-def test_bad_api_key_providers_fail_at_config_load(
+def test_bad_api_key_providers_fail_at_construction(
     workspace: Workspace, monkeypatch: pytest.MonkeyPatch, providers: Any, match: str
 ) -> None:
     class BadKeys(FakeExtractor):
@@ -2369,5 +2428,6 @@ def test_bad_api_key_providers_fail_at_config_load(
     BadKeys.api_key_providers = providers
     provider = install(monkeypatch, BadKeys)
     _write_keyed_config(workspace, provider)
+    configs = load_extractor_configs(workspace)
     with pytest.raises(ExtractorConfigInvalid, match=match):
-        load_extractor_configs(workspace)
+        make_extractor(configs[NAME])

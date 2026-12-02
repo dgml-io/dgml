@@ -6394,6 +6394,8 @@ def test_extraction_extract_batch_skips_the_values_model_check_when_it_never_run
 def test_extraction_extract_reports_a_broken_extractor_config(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    """A malformed table fails every extraction at load, bound or not. (A class
+    that will not import fails only the docsets bound to it, when extracted.)"""
     ws = tmp_path / "ws"
     _init_ws(ws)
     capsys.readouterr()
@@ -6401,7 +6403,7 @@ def test_extraction_extract_reports_a_broken_extractor_config(
         dump_toml(
             {
                 "grounded": {"schema_model": "a/b", "values_model": "c/d"},
-                "extractors": {"broken": {"provider": "no.such.module:Nope"}},
+                "extractors": {"broken": {"provider": ""}},
             }
         ),
         encoding="utf-8",

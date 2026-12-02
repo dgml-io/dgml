@@ -74,12 +74,14 @@ from .errors import (
     AuthError,
     ConversionFailed,
     DgmlError,
+    ExtractorConfigInvalid,
     ExtractorFailed,
     ExtractorNotConfigured,
     ExtractorOutputInvalid,
     FileNotFound,
     GroundedConfigInvalid,
     GroundedConfigMissing,
+    ModelsConfigInvalid,
     SchemaGenerationFailed,
     SchemaInvalid,
     ValuesExtractionFailed,
@@ -113,11 +115,11 @@ from .extractor import (
     ValueExtractor,
     clean_stats,
     clean_usage,
+    extractor_class,
     load_extractor_configs,
     make_extractor,
     output_from_json,
     output_to_json,
-    resolve_extractor_class,
     validate_extractor_output,
 )
 from .files import FileStore
@@ -329,6 +331,10 @@ _WARNED_EXTRACTOR_FALLBACK: set[tuple[str, str]] = set()
 #: File ids a fallback summary line names before "and N more".
 _FALLBACK_SUMMARY_IDS = 5
 
+#: What constructing an extractor raises for a misconfiguration, not a failure:
+#: a run never falls back from these (see ``_FileExtraction.take_output``).
+_CONFIG_ERRORS = (ExtractorConfigInvalid, ModelsConfigInvalid)
+
 
 # ---- Config ---------------------------------------------------------------
 
@@ -374,7 +380,8 @@ class GroundedConfig:
     # Checked by name only: a budget the model refuses fails in phase 3, after
     # the values call has been paid for, on the first page that needs grounding.
     locations_reasoning_effort: str | None = _LOCATIONS_REASONING_EFFORT
-    # Every ``[extractors.<name>]`` table, by name, each checked at load: the
+    # Every ``[extractors.<name>]`` table, by name, its universal keys checked
+    # at load (the class is imported when a docset bound to it is extracted): the
     # custom extractors that replace the three LLM phases for the docsets bound
     # to them (``DocSet.extractor``).
     extractors: Mapping[str, ExtractorConfig] = field(default_factory=dict)
@@ -384,13 +391,10 @@ class GroundedConfig:
     # ``for_docset``, never by the caller: every extraction narrows the config
     # again from the docset's binding, so a value set by hand is replaced.
     extractor: ExtractorConfig | None = None
-    # Per extractor name, the ``[models]`` provider pairs of the providers its
-    # class lists in ``api_key_providers``, read at load:
-    # :func:`~dgml_core.extractor.make_extractor` resolves them when it
-    # constructs the extractor.
-    provider_credentials: Mapping[str, Mapping[Provider, Credentials]] = field(
-        default_factory=dict, repr=False
-    )
+    # The merged ``[models]`` section as read at load. :meth:`credentials_for`
+    # reads an extractor's provider pairs out of it when the extractor is
+    # constructed, once its class (and so its ``api_key_providers``) is known.
+    models: Mapping[str, Any] = field(default_factory=dict, repr=False)
 
     def extractor_for(self, workspace: Workspace, docset_id: str) -> ExtractorConfig | None:
         """The extractor *docset_id* is bound to, ``None`` for dgml's own
@@ -419,10 +423,14 @@ class GroundedConfig:
         return replace(self, extractor=self.extractor_for(workspace, docset_id))
 
     def credentials_for(self, extractor: ExtractorConfig | None) -> Mapping[Provider, Credentials]:
-        """The provider pairs read for *extractor* (by its name); empty for none."""
-        if extractor is None or extractor.name is None:
+        """The ``[models]`` provider pairs of the providers *extractor*'s class
+        lists in ``api_key_providers``; empty for none. Imports the class, so it
+        raises :class:`~dgml_core.errors.ExtractorConfigInvalid` for one that
+        cannot be imported, and ``ModelsConfigInvalid`` for a malformed pair of
+        a provider it asks for (pairs it does not ask for are not read)."""
+        if extractor is None or not self.models:
             return {}
-        return self.provider_credentials.get(extractor.name, {})
+        return provider_keys(self.models, providers=extractor_class(extractor).api_key_providers)
 
     def with_extractor_fallback(self, fallback: bool) -> GroundedConfig:
         """This config with every extractor's ``fallback`` set to *fallback*."""
@@ -471,14 +479,15 @@ def load_grounded_config(
     config's ``[grounded]`` section and ``[models]`` tiers. A model set on the
     section overrides its tier.
 
-    Every ``[extractors.<name>]`` table is loaded too, used or not: each
-    class is imported and its ``parse_config`` run, and the ``[models]``
-    provider pairs (``provider_credentials``) of the providers it lists in
-    ``api_key_providers`` are read; a malformed pair of one of those raises
-    ``ModelsConfigInvalid``, and pairs no extractor lists are not read. So one
-    broken table fails every value extraction. A caller that never extracts
-    values passes ``extractors=False``: the section is not read, ``extractors``
-    is empty, and a broken table cannot fail it.
+    Every ``[extractors.<name>]`` table is loaded too, used or not, but only
+    dgml's own keys are checked (:func:`~dgml_core.extractor.load_extractor_configs`):
+    a malformed table or name fails every value extraction. The class is not
+    imported here. It is imported, its ``parse_config`` run and its ``[models]``
+    provider pairs read (:meth:`GroundedConfig.credentials_for`) when a docset
+    bound to it is extracted, so a broken extractor module fails only the
+    docsets bound to it. A caller that never extracts values passes
+    ``extractors=False``: the section is not read, ``extractors`` is empty, and
+    a broken table cannot fail it.
 
     The result is workspace-wide (``extractor`` is ``None``); :meth:`GroundedConfig.for_docset`
     narrows it to one docset's extractor.
@@ -542,15 +551,6 @@ def load_grounded_config(
 
     extractor_configs = load_extractor_configs(workspace, merged=merged) if extractors else {}
     models = merged.get(ConfigSection.MODELS)
-    # Only the pairs each extractor asks for: a malformed pair of a provider no
-    # extractor uses is left to the loader that would use it.
-    provider_credentials = {
-        name: provider_keys(
-            models, providers=resolve_extractor_class(ext.provider).api_key_providers
-        )
-        for name, ext in extractor_configs.items()
-        if isinstance(models, dict)
-    }
 
     return GroundedConfig(
         schema_model=schema.model,
@@ -565,7 +565,7 @@ def load_grounded_config(
         values_reasoning_effort=values_reasoning_effort,
         locations_reasoning_effort=locations_reasoning_effort,
         extractors=extractor_configs,
-        provider_credentials=provider_credentials,
+        models=models if isinstance(models, dict) else {},
     )
 
 
@@ -1311,9 +1311,7 @@ def _extract_one(
         write_stats=write_stats,
         record_usage=record_usage,
     )
-    extractor = _construct_extractor(
-        run.extractor_config, run.config.credentials_for(run.extractor_config)
-    )
+    extractor = _construct_extractor(run.extractor_config, run.config)
     # Logged once the run is set up, so a refused file (no schema, not
     # assigned) never reads as started. A failure is the caller's to report:
     # only it knows whether one is soft (auto-extraction) or raised.
@@ -1358,16 +1356,19 @@ def _extract_one(
 
 
 def _construct_extractor(
-    config: ExtractorConfig | None, credentials: Mapping[Provider, Credentials]
+    config: ExtractorConfig | None, grounded: GroundedConfig
 ) -> ValueExtractor | Exception | None:
     """The docset's extractor, constructed with the provider keys it asks for
-    out of *credentials*; ``None`` when it has none; the exception its
-    constructor raised, which every file of the run then fails with (or falls
-    back from), as a failing ``extract`` would."""
+    out of *grounded*'s ``[models]``; ``None`` when it has none; else the
+    exception constructing it raised, which every file of the run then fails
+    with, as a failing ``extract`` would. This is where the class is first
+    imported, so a broken module or options (:class:`ExtractorConfigInvalid`)
+    and a malformed provider pair (``ModelsConfigInvalid``) arrive here too;
+    :meth:`_FileExtraction.take_output` never falls back from those."""
     if config is None:
         return None
     try:
-        return make_extractor(config, credentials=credentials)
+        return make_extractor(config, credentials=grounded.credentials_for(config))
     except Exception as exc:
         return exc
 
@@ -1693,6 +1694,13 @@ class _FileExtraction:
             )
             return True
         self.extractor_error = f"{type(error).__name__}: {error}"
+        if isinstance(error, _CONFIG_ERRORS):
+            # A misconfigured extractor (its module will not import, its options
+            # are rejected, a provider pair it asks for is malformed) is the
+            # user's to fix, not a failure to paper over: never a fallback,
+            # and the error keeps its class and its message, which names the
+            # table.
+            raise error
         if not config.fallback:
             # Every message names the extractor. A DGML error the extractor
             # raised (or the invalid-output error) keeps its class, so its code
@@ -2134,8 +2142,20 @@ class _FileExtraction:
     def _extractor_verifies_boxes(self) -> bool:
         # Read from the class, not ``self.extractor``: the batch driver keeps
         # the run's one instance to itself, and a replayed output has none.
+        # A replayed output can outlive its class's importability; dgml then
+        # checks the boxes itself, the safe side.
         config = self.extractor_config
-        return config is not None and bool(resolve_extractor_class(config.provider).verifies_boxes)
+        if config is None:
+            return False
+        try:
+            return bool(extractor_class(config).verifies_boxes)
+        except ExtractorConfigInvalid as exc:
+            logger.warning(
+                "file %s: %s; checking the replayed output's boxes as dgml's own",
+                self.file_id,
+                exc,
+            )
+            return False
 
     def fail(self, exc: BaseException) -> None:
         """Note why the run failed, for the usage row and the stats, and keep
@@ -2609,7 +2629,7 @@ def extract_values_batch_pairs(
             assert first.extractor_config is not None
             done, group_fallbacks = _run_extractor_batch(
                 first.extractor_config,
-                first.config.credentials_for(first.extractor_config),
+                first.config,
                 runs,
                 group,
                 _fail,
@@ -2723,7 +2743,7 @@ def extract_values_batch_pairs(
 
 def _run_extractor_batch(
     config: ExtractorConfig,
-    credentials: Mapping[Provider, Credentials],
+    grounded: GroundedConfig,
     runs: dict[ExtractionPair, _FileExtraction],
     order: list[ExtractionPair],
     fail: Callable[[ExtractionPair, Exception], None],
@@ -2743,7 +2763,7 @@ def _run_extractor_batch(
     resume calls the extractor for that file again. If it fails again, the
     fallback's phase 1 is replayed from the response store; if it succeeds, its
     tree is taken and the fallback's recorded responses go unused."""
-    extractor = _construct_extractor(config, credentials)
+    extractor = _construct_extractor(config, grounded)
     jobs = sys.modules.get("dgml_core.batch.jobs")
     job = None if jobs is None else jobs.active_session()
 

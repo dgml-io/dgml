@@ -109,14 +109,20 @@ turn the fallback off for one call, pass `extractor_fallback=False` to
 
 ### When the tables are checked
 
-Every `[extractors.<name>]` table is checked when the config is loaded, before
-any file is read, by every command that extracts (`extraction extract` and
-the auto-extraction of `docset add-file`, `file add --auto-classify`, `cluster`
-and `docset run`): the name, dgml's keys, the class import and its
-`parse_config`. A table no docset uses is checked too, so one broken table
-fails every value extraction in the workspace, including docsets that use
-dgml's own pipeline. Schema generation does not read `[extractors]`, so it is
-not affected.
+The checks happen in two stages.
+
+- **At config load**, by every command that extracts (`extraction extract` and
+  the auto-extraction of `docset add-file`, `file add --auto-classify`,
+  `cluster` and `docset run`), dgml checks what it owns in every table: the
+  name, `provider` being set, `fallback` and `max_concurrency`. A table no
+  docset uses is checked too, so a malformed one fails every value
+  extraction in the workspace. Schema generation does not read
+  `[extractors]`, so it is not affected.
+- **When a docset bound to the extractor is extracted**, dgml imports the
+  class, runs its `parse_config` and reads the `[models]` keys its
+  `api_key_providers` asks for. A module that fails to import, whatever it
+  raises, or options the class rejects fail only the docsets bound to that
+  extractor. A table no docset uses is never imported.
 
 `--values-model` and `--values-effort` override the values model, which only
 dgml's own pipeline uses, so for a docset bound to an extractor they affect
@@ -323,9 +329,12 @@ the files the earlier extractor already handled.
 
 - A config error (`EXTRACTOR_CONFIG_INVALID`): a bad name, a bad dotted path,
   a class that is not a `ValueExtractor` or is abstract, `parse_config` raising
-  or returning `None`, an unknown option key. Raised at config load, for any
-  table, used or not. Never falls back. The message starts with the table
-  (`'extractors.contract': …`).
+  or returning `None`, an unknown option key. A malformed table or name is
+  raised at config load, for any table, used or not. A class or option problem
+  is raised when a docset bound to the extractor is extracted, for that
+  docset's files only. Never falls back, and neither does a malformed
+  `[models]` key pair of a provider the class asks for (`MODELS_CONFIG_INVALID`).
+  The message starts with the table (`'extractors.contract': …`).
 - A docset bound to a name the config does not define
   (`EXTRACTOR_NOT_CONFIGURED`). Raised before the file is read. Never falls
   back.
