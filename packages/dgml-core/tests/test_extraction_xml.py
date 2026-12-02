@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 import pytest
@@ -916,6 +917,59 @@ def test_without_keep_unboxed_a_printed_value_with_no_box_is_dropped() -> None:
     assert result.paths == ["Total=4.00", "Region=EMEA (unsupported)"]
     assert set(values) == {"Name"}
     assert unboxed_value_paths(values) == []
+
+
+def _term_vocab() -> Vocabulary:
+    return Vocabulary(
+        namespace_uri="http://www.dgml.io/acme/contracts#",
+        roots=[Tag(name="Term", kind="field"), Tag(name="PeriodStart", kind="field")],
+    )
+
+
+def _period_start_tag(xml: str) -> str:
+    """The opening ``docset:PeriodStart`` tag in *xml*, attributes and all."""
+    found = re.search(r"<docset:PeriodStart\b[^>]*>", xml)
+    assert found is not None
+    return found.group(0)
+
+
+def test_keep_unboxed_writes_a_partly_printed_value_as_printed_text() -> None:
+    """Phase 1 read "2024" on page 1, completed from Term, and grounding
+    found no box. Kept, it loses its inputs (counted): with dg:inputs and
+    neither dg:origin nor dg:method it would read as an inferred judgment,
+    not as printed text."""
+    values: dict[str, Any] = {
+        "Term": {"text": "twelve months", "locations": _BOX},
+        "PeriodStart": {"text": "2024", "locations": _NO_BOX, "inputs": ["Term"]},
+    }
+    assert drop_unboxed_values(values, keep_unboxed=True) == (0, 1, [], 0)
+    assert values["PeriodStart"] == {"text": "2024", "locations": _NO_BOX}
+    assert unboxed_value_paths(values) == ["PeriodStart=2024"]
+    xml = standalone_extraction_doc(values, vocab=_term_vocab())
+    tag = _period_start_tag(xml)
+    assert f"{tag}2024</docset:PeriodStart>" in xml
+    for attr in ("dg:inputs", "dg:origin", "dg:method"):
+        assert attr not in tag
+
+
+def test_keep_unboxed_drops_a_kept_values_evidence() -> None:
+    """A boxed evidence item is written as a dg:chunk the value names in
+    dg:inputs: the same inferred reading. Kept, the value loses its evidence
+    (counted), and no chunk is written."""
+    values: dict[str, Any] = {
+        "PeriodStart": {
+            "text": "2024",
+            "locations": _NO_BOX,
+            "evidence": [{"text": "the 2024 term", "locations": _BOX}],
+        },
+    }
+    assert drop_unboxed_values(values, keep_unboxed=True) == (0, 1, [], 0)
+    assert values["PeriodStart"] == {"text": "2024", "locations": _NO_BOX}
+    xml = standalone_extraction_doc(values, vocab=_term_vocab())
+    assert "the 2024 term" not in xml
+    tag = _period_start_tag(xml)
+    for attr in ("dg:inputs", "dg:origin", "dg:method"):
+        assert attr not in tag
 
 
 def test_unprinted_and_partly_boxed_values_are_kept() -> None:

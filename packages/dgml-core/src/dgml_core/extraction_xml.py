@@ -434,8 +434,9 @@ class UnverifiableReason(StrEnum):
 class UnboxedResult(NamedTuple):
     """What :func:`drop_unboxed_values` removed: printed values with no box
     (``values``), unprinted values with nothing to verify them by
-    (``unsupported``), inputs that named a removed value (``inputs``), and
-    each removed value as ``"path=text"`` (``paths``)."""
+    (``unsupported``), inputs that named a removed value plus the inputs and
+    evidence items a value kept with no box lost (``inputs``), and each
+    removed value as ``"path=text"`` (``paths``)."""
 
     values: int
     inputs: int
@@ -450,9 +451,7 @@ def _unverifiable(leaf: dict[str, Any], values: dict[str, Any]) -> UnverifiableR
     boxed evidence) — the model returned it bare, or claimed a calculation
     or inference and named nothing."""
     if "locations" in leaf:
-        if _origin_from_locations(leaf["locations"]) is None:
-            return UnverifiableReason.UNBOXED
-        return None
+        return UnverifiableReason.UNBOXED if _is_unboxed(leaf) else None
     method = leaf.get("method")
     if method == ValueMethod.DEFAULTED:
         return None
@@ -486,9 +485,16 @@ def drop_unboxed_values(values: dict[str, Any], *, keep_unboxed: bool = False) -
 
     With *keep_unboxed*, a printed value with no box stays and is written
     without ``dg:origin`` (:func:`unboxed_value_paths` lists them); only
-    unsupported values are removed."""
+    unsupported values are removed. A kept value loses its ``inputs`` and its
+    ``evidence``, counted in ``inputs`` like any other dropped input: with
+    ``dg:inputs`` (naming an input, or the ``dg:chunk`` of a boxed evidence
+    item) and neither ``dg:origin`` nor ``dg:method``, a value printed in part
+    would read as an inferred judgment. So it is written as a plain printed
+    value, with no provenance."""
     unboxed = unsupported = dropped_inputs = 0
     dropped_paths: list[str] = []
+    if keep_unboxed:
+        dropped_inputs += _strip_unboxed_provenance(values)
     while True:
         marks = {
             path: reason
@@ -517,8 +523,28 @@ def unboxed_value_paths(values: dict[str, Any]) -> list[str]:
     return [
         f"{path_to_str(path)}={leaf.get('text')}"
         for path, leaf in walk_all_leaves(values)
-        if "locations" in leaf and _origin_from_locations(leaf["locations"]) is None
+        if _is_unboxed(leaf)
     ]
+
+
+def _is_unboxed(leaf: dict[str, Any]) -> bool:
+    """True for a printed value (one with ``locations``) with no usable box."""
+    return "locations" in leaf and _origin_from_locations(leaf["locations"]) is None
+
+
+def _strip_unboxed_provenance(values: dict[str, Any]) -> int:
+    """Remove ``inputs`` and ``evidence`` from every printed value with no
+    box, in place, and return how many entries went: what a value
+    :func:`drop_unboxed_values` keeps with no box gives up."""
+    stripped = 0
+    for _path, leaf in walk_all_leaves(values):
+        if not _is_unboxed(leaf):
+            continue
+        for key in ("inputs", "evidence"):
+            entries = leaf.pop(key, None)
+            if isinstance(entries, list):
+                stripped += len(entries)
+    return stripped
 
 
 class _Pruned(NamedTuple):
