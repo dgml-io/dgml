@@ -382,8 +382,9 @@ class GroundedConfig:
     # the values call has been paid for, on the first page that needs grounding.
     locations_reasoning_effort: str | None = _LOCATIONS_REASONING_EFFORT
     # Write a printed value grounding found no box for (without dg:origin,
-    # listed in ``matching.kept_unboxed``) instead of dropping it. Off by
-    # default: such a value can't be checked against the page.
+    # inputs or evidence, listed in ``matching.kept_unboxed``) instead of
+    # dropping it. Off by default: such a value can't be checked against the
+    # page, and the page it cites may be one the file does not have.
     keep_unboxed_values: bool = False
     # Every ``[extractors.<name>]`` table, by name, its universal keys checked
     # at load (the class is imported when a docset bound to it is extracted): the
@@ -2062,7 +2063,12 @@ class _FileExtraction:
         # A printed value grounding couldn't box can't be tied to the page,
         # and a value with no box, no default and nothing it used can't be
         # verified: drop them rather than write them with no provenance. With
-        # keep_unboxed_values the first kind is written, and listed.
+        # keep_unboxed_values the first kind is written as plain printed text
+        # (its inputs and evidence go), and listed. That includes a value
+        # citing a page the file does not have, which phase 3 skipped
+        # (pages_out_of_range): a kept value is no evidence it is on the page.
+        # A custom extractor's tree gets the same call; its value arrives
+        # here unboxed only when verify_boxes rejected its box.
         unboxed = drop_unboxed_values(final_values, keep_unboxed=self.config.keep_unboxed_values)
         self.dropped_unboxed_values = unboxed.values
         self.dropped_unboxed_paths = unboxed.paths

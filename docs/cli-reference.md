@@ -1506,8 +1506,10 @@ Two formats are involved:
 The LLM is configurable like every other model-using command — via the
 `grounded` section of the workspace `config.toml` (`schema_model`,
 `values_model`, `values_reasoning_effort`, `locations_reasoning_effort`, API
-keys, `max_tool_iters`, `keep_unboxed_values`), with per-call overrides on the
-commands below.
+keys, `max_tool_iters`), with per-call overrides on the commands below.
+`keep_unboxed_values` (under "Value provenance" below) has no per-call
+override: it is set in the `[grounded]` table, or by a library caller with
+`Grounded(keep_unboxed_values=True)`.
 
 ### `dgml extraction generate-schema <docset_id> [--from-file ID ...] [--schema-model M] [--batch]`
 
@@ -1864,9 +1866,17 @@ dropped value is listed as `"path=text"` in `matching.dropped_unboxed`
 
 With `grounded.keep_unboxed_values = true`, a printed value left with no box is
 written anyway, without `dg:origin`, and listed as `"path=text"` in
-`matching.kept_unboxed` (counted in `matching.kept_unboxed_values`). On a
-scanned page, where grounding can miss most boxes, that keeps the values phase
-1 read; nothing in the XML ties them to the page.
+`matching.kept_unboxed` (counted in `matching.kept_unboxed_values`). It is
+written as plain printed text: a value printed in part loses its `inputs` and
+`evidence` (counted in `matching.dropped_inputs`), since with `dg:inputs` and
+no `dg:origin` it would read as an inferred judgment. On a scanned page, where
+grounding can miss most boxes, that keeps the values phase 1 read; nothing in
+the XML ties them to the page. A kept value names a page and no box, and that
+page may be one the file does not have (phase 3 skips it, counted in
+`phases.phase3.pages_out_of_range`, and the value stays unboxed), so a kept
+value is not evidence it was found on the page. A custom extractor's value is
+treated the same way: one whose box the text-layer check rejected is kept or
+dropped by the same setting.
 
 A value printed in part keeps its boxes **and** names its inputs, so one
 element holds the whole fact:

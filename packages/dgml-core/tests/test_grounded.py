@@ -4153,7 +4153,11 @@ def test_extract_values_phase3_skips_a_page_the_file_does_not_have(
 
 def test_extract_values_keeps_a_value_with_no_box_when_configured(workspace: Workspace) -> None:
     """The same unboxable leaf, with ``keep_unboxed_values``: it is written
-    without dg:origin, not dropped, and the stats list it as kept."""
+    without dg:origin, not dropped, and the stats list it as kept.
+
+    Intended: "Farewell" cites page 2 of a one-page file, which phase 3
+    skipped, and is written all the same. A kept value is no evidence it was
+    found on the page (the docs of ``keep_unboxed_values`` say so)."""
     fid = "f1aaaaaaaaaa"
     ds_id, phase1_values = _seed_two_leaves_one_missing_page(workspace, fid, page_count=1)
     phase3_args = {"locations": [{"id": "a", "bounding_boxes": [[10.0, 20.0, 30.0, 40.0]]}]}
