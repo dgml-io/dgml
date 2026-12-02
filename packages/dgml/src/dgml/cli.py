@@ -243,6 +243,14 @@ _DEBUG_HELP = (
     "kept and no usage rows are written. Does not change log output (that is "
     "--verbose / DGML_DEBUG=1)."
 )
+_EXTRACTOR_FLAG_HELP = (
+    "Bind the DocSet to the custom extractor defined as [extractors.NAME] in config.toml: "
+    "its files are extracted with that extractor instead of dgml's own pipeline. NAME takes "
+    f"the DocSet id grammar, {RECORD_ID_SHAPE}, with no double underscore and no "
+    "underscore at the end (INVALID_ARGUMENT otherwise). A name the config does not define "
+    "is accepted with a warning; extracting fails with EXTRACTOR_NOT_CONFIGURED until it is "
+    "defined."
+)
 
 
 def _add_global_flags(parser: argparse.ArgumentParser, *, suppress: bool) -> None:
@@ -635,15 +643,27 @@ def _build_parser() -> argparse.ArgumentParser:
             "generic ones."
         ),
     )
+    ds_create.add_argument("--extractor", default=None, metavar="NAME", help=_EXTRACTOR_FLAG_HELP)
     docset.add_parser("list", parents=[common], help="List DocSets.")
     ds_show = docset.add_parser("show", parents=[common], help="Show one DocSet.")
     ds_show.add_argument("docset_id")
     ds_update = docset.add_parser(
-        "update", parents=[common], help="Update name and/or description."
+        "update",
+        parents=[common],
+        help="Update the name, description or custom extractor of a DocSet.",
     )
     ds_update.add_argument("docset_id")
     ds_update.add_argument("--name")
     ds_update.add_argument("--description")
+    ds_update_extractor = ds_update.add_mutually_exclusive_group()
+    ds_update_extractor.add_argument(
+        "--extractor", default=None, metavar="NAME", help=_EXTRACTOR_FLAG_HELP
+    )
+    ds_update_extractor.add_argument(
+        "--clear-extractor",
+        action="store_true",
+        help="Unbind the DocSet from its custom extractor: dgml's own pipeline extracts it.",
+    )
     ds_delete = docset.add_parser(
         "delete", parents=[common], help="Delete a DocSet (does NOT delete its underlying Files)."
     )
@@ -3526,6 +3546,16 @@ def _add_extraction_subparsers(
             "'default' to send no reasoning effort."
         ),
     )
+    ex_extract.add_argument(
+        "--no-extractor-fallback",
+        action="store_true",
+        help=(
+            "When the docset is bound to a custom extractor: fail a file the extractor fails "
+            "instead of extracting it with dgml's own pipeline (overrides the "
+            "extractor's fallback setting for this call). INVALID_ARGUMENT when the docset "
+            "is bound to no extractor."
+        ),
+    )
     _add_batch_arguments(ex_extract, what="extraction")
 
     ex_get_values = extraction.add_parser(
@@ -3603,7 +3633,8 @@ def _extract_many(
     without parsing the summary. An empty run (``--all`` on an empty DocSet)
     exits ``0``.
     """
-    from dgml_core.grounded import extract_values_many, values_batch_stages
+    from dgml_core.extraction import extractor_key, failed_run_model
+    from dgml_core.grounded import extract_values_many, extraction_batch_stages
 
     store = DocSetStore(ws)
     store.get(args.docset_id)  # raises DocSetNotFound
@@ -3615,7 +3646,7 @@ def _extract_many(
     if args.batch:
         # Checked before any file is read, and before the job opens, so a
         # rejected run leaves no job behind.
-        _batch_preflight(values_batch_stages(config.values_model, config.values_reasoning_effort))
+        _batch_preflight(extraction_batch_stages(config))
         _start_batch_job(args, ws, command="extraction extract")
     many = extract_values_many(
         ws,
@@ -3641,11 +3672,12 @@ def _extract_many(
         one: dict[str, Any] = {
             "docset_id": args.docset_id,
             "file_id": fid,
-            "model": config.values_model,
+            "model": outcome.model,
             "mode": outcome.mode,
             "tool_calls": outcome.tool_calls,
             "field_count": len(outcome.values),
             "xml_key": outcome.xml_key,
+            **extractor_key(config, outcome.extractor),
         }
         if batch_block is not None:
             one["batch"] = batch_block
@@ -3656,16 +3688,26 @@ def _extract_many(
     for fid in file_ids:
         outcome = outcomes[fid]
         if isinstance(outcome, BaseException):
-            results.append({"file_id": fid, "status": "failed", "error": _error_block(outcome)})
+            results.append(
+                {
+                    "file_id": fid,
+                    "status": "failed",
+                    "model": failed_run_model(config, outcome),
+                    "error": _error_block(outcome),
+                    **extractor_key(config, None),
+                }
+            )
         else:
             results.append(
                 {
                     "file_id": fid,
                     "status": "ok",
+                    "model": outcome.model,
                     "mode": outcome.mode,
                     "tool_calls": outcome.tool_calls,
                     "field_count": len(outcome.values),
                     "xml_key": outcome.xml_key,
+                    **extractor_key(config, outcome.extractor),
                 }
             )
     payload: dict[str, Any] = {
@@ -3687,7 +3729,7 @@ def _extract_many(
 
 def _extraction_cmd(args: argparse.Namespace, ws: Workspace, fmt: str) -> int:
     """Dispatch the `extraction` command group."""
-    from dgml_core.extraction import extract_file, extraction_config
+    from dgml_core.extraction import extract_file, extraction_config, extractor_key
     from dgml_core.extraction_schema import rnc_to_json_schema
     from dgml_core.grounded import (
         generate_schema,
@@ -3701,7 +3743,7 @@ def _extraction_cmd(args: argparse.Namespace, ws: Workspace, fmt: str) -> int:
 
     if sub == "generate-schema":
         ds = store.get(args.docset_id)  # raises DocSetNotFound
-        config = load_grounded_config(ws, schema_model=args.schema_model or None)
+        config = load_grounded_config(ws, schema_model=args.schema_model or None, extractors=False)
         if args.batch:
             # Before any PDF is read: an unsupported provider is BATCH_UNAVAILABLE,
             # never a silent full-price call.
@@ -3798,8 +3840,17 @@ def _extraction_cmd(args: argparse.Namespace, ws: Workspace, fmt: str) -> int:
             parse_reasoning_effort(args.values_effort, source="--values-effort")
         if args.locations_effort is not None:
             parse_reasoning_effort(args.locations_effort, source="--locations-effort")
+        extractor_fallback = False if args.no_extractor_fallback else None
         if len(extract_ids) == 1 and not args.all and not args.batch:
             # The original single-file form: output and errors unchanged.
+            config = extraction_config(
+                ws,
+                docset_id=args.docset_id,
+                values_model=args.values_model,
+                values_effort=args.values_effort,
+                locations_effort=args.locations_effort,
+                extractor_fallback=extractor_fallback,
+            )
             result = extract_file(
                 ws,
                 args.docset_id,
@@ -3807,6 +3858,7 @@ def _extraction_cmd(args: argparse.Namespace, ws: Workspace, fmt: str) -> int:
                 values_model=args.values_model,
                 values_effort=args.values_effort,
                 locations_effort=args.locations_effort,
+                extractor_fallback=extractor_fallback,
                 write_stats=args.debug,
                 record_usage=args.debug,
             )
@@ -3819,6 +3871,7 @@ def _extraction_cmd(args: argparse.Namespace, ws: Workspace, fmt: str) -> int:
                     "tool_calls": result.tool_calls,
                     "field_count": len(result.values),
                     "xml_key": result.xml_key,
+                    **extractor_key(config, result.extractor),
                 },
                 fmt,
             )
@@ -3829,9 +3882,11 @@ def _extraction_cmd(args: argparse.Namespace, ws: Workspace, fmt: str) -> int:
             fmt,
             config=extraction_config(
                 ws,
+                docset_id=args.docset_id,
                 values_model=args.values_model,
                 values_effort=args.values_effort,
                 locations_effort=args.locations_effort,
+                extractor_fallback=extractor_fallback,
             ),
             file_ids=extract_ids,
             single=len(extract_ids) == 1 and not args.all,
@@ -4124,6 +4179,7 @@ _RUN_PASSTHROUGH: tuple[tuple[str, str, bool, str], ...] = (
     ("--values-model", "values_model", True, "extract"),
     ("--values-effort", "values_effort", True, "extract"),
     ("--locations-effort", "locations_effort", True, "extract"),
+    ("--no-extractor-fallback", "no_extractor_fallback", False, "extract"),
 )
 _RUN_BOOLEAN_OPTIONAL: frozenset[str] = frozenset({"--batch-label"})
 
@@ -4386,10 +4442,10 @@ def _docset_run_cmd(args: argparse.Namespace, ws: Workspace, fmt: str) -> int:
     turn a resumed run into a different one."""
     from dgml_core.generation import load_generation_batch, resolve_generation_config
     from dgml_core.grounded import (
+        extraction_batch_stages,
         load_grounded_config,
         parse_reasoning_effort,
         schema_batch_request,
-        values_batch_stages,
     )
 
     ds_store = DocSetStore(ws)
@@ -4434,15 +4490,24 @@ def _docset_run_cmd(args: argparse.Namespace, ws: Workspace, fmt: str) -> int:
     # The flag models go in as the loader's overrides, as the steps pass them:
     # they satisfy resolution and carry their own credentials.
     extracting = want_extract and (has_schema or bool(args.schema_from))
+    # Narrowed to the docset, so a binding the config does not define
+    # (EXTRACTOR_NOT_CONFIGURED) fails here too.
     grounded = (
         load_grounded_config(
             ws,
             schema_model=args.schema_model or None,
             values_model=args.values_model or None,
-        )
+        ).for_docset(ws, args.docset_id)
         if extracting
         else None
     )
+    if grounded is not None and args.no_extractor_fallback and grounded.extractor is None:
+        # The extract step refuses this (INVALID_ARGUMENT); refused now, before
+        # the earlier steps pay.
+        raise InvalidArgument(
+            f"docset '{args.docset_id}' is bound to no custom extractor, "
+            "so there is no extractor fallback to set"
+        )
 
     session = None
     if batch:
@@ -4484,12 +4549,11 @@ def _docset_run_cmd(args: argparse.Namespace, ws: Workspace, fmt: str) -> int:
                 if args.batch_label is not None
                 else load_generation_batch_label(ws)
             )
+        if grounded is not None and args.no_extractor_fallback:
+            # As the extract step applies the flag: its values model never runs.
+            grounded = grounded.with_extractor_fallback(False)
         if grounded is not None and (has_schema or args.schema_from):
-            stages.update(
-                values_batch_stages(
-                    grounded.values_model, grounded.values_reasoning_effort, stage="extract"
-                )
-            )
+            stages.update(extraction_batch_stages(grounded, stage="extract"))
         _batch_preflight(stages)
         session = _start_batch_job(args, ws, command="docset run", pinned=pinned)
         schema_needed = bool(session.state.setdefault(_RUN_SCHEMA_NEEDED_STATE, schema_needed))
@@ -4632,6 +4696,7 @@ def _docset_cmd(args: argparse.Namespace, ws: Workspace, fmt: str) -> int:
             description=args.description,
             key_questions=args.key_questions,
             docset_id=args.id,
+            extractor=args.extractor,
         )
         _emit(ds.to_json(), fmt)
     elif sub == "list":
@@ -4639,7 +4704,11 @@ def _docset_cmd(args: argparse.Namespace, ws: Workspace, fmt: str) -> int:
     elif sub == "show":
         _emit(store.get(args.docset_id).to_json(), fmt)
     elif sub == "update":
-        ds = store.update(args.docset_id, name=args.name, description=args.description)
+        ds = store.update(
+            args.docset_id, name=args.name, description=args.description, extractor=args.extractor
+        )
+        if args.clear_extractor:
+            ds = store.clear_extractor(args.docset_id)
         _emit(ds.to_json(), fmt)
     elif sub == "delete":
         store.delete(args.docset_id)
