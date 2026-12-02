@@ -56,6 +56,7 @@ from __future__ import annotations
 
 import re
 from decimal import Decimal, InvalidOperation
+from enum import StrEnum
 from typing import Any, NamedTuple
 
 from lxml import etree  # type: ignore[import-untyped]
@@ -419,6 +420,17 @@ def verify_input_citations(values: dict[str, Any]) -> CitationResult:
 # ── printed values grounding couldn't box are dropped ────────────────────────
 
 
+class UnverifiableReason(StrEnum):
+    """Why a value can't be written (:func:`_unverifiable`), and so why
+    :func:`drop_unboxed_values` removes it: ``UNBOXED`` a printed value
+    grounding found no box for, ``UNSUPPORTED`` a value with no box, no
+    default and nothing it used. An unsupported value is listed in
+    ``dropped_unboxed`` as ``"path=text (unsupported)"``."""
+
+    UNBOXED = "unboxed"
+    UNSUPPORTED = "unsupported"
+
+
 class UnboxedResult(NamedTuple):
     """What :func:`drop_unboxed_values` removed: printed values with no box
     (``values``), unprinted values with nothing to verify them by
@@ -431,14 +443,16 @@ class UnboxedResult(NamedTuple):
     unsupported: int = 0
 
 
-def _unverifiable(leaf: dict[str, Any], values: dict[str, Any]) -> str | None:
-    """Why *leaf* can't be written, or ``None`` when it can: ``"unboxed"``
-    for a printed value no box was found for, ``"unsupported"`` for a value
+def _unverifiable(leaf: dict[str, Any], values: dict[str, Any]) -> UnverifiableReason | None:
+    """Why *leaf* can't be written, or ``None`` when it can: ``UNBOXED``
+    for a printed value no box was found for, ``UNSUPPORTED`` for a value
     with no box, no default, and nothing it used (no resolvable input and no
     boxed evidence) — the model returned it bare, or claimed a calculation
     or inference and named nothing."""
     if "locations" in leaf:
-        return "unboxed" if _origin_from_locations(leaf["locations"]) is None else None
+        if _origin_from_locations(leaf["locations"]) is None:
+            return UnverifiableReason.UNBOXED
+        return None
     method = leaf.get("method")
     if method == ValueMethod.DEFAULTED:
         return None
@@ -449,7 +463,7 @@ def _unverifiable(leaf: dict[str, Any], values: dict[str, Any]) -> str | None:
             isinstance(refs, list) and any(_resolvable_input(values, r) is not None for r in refs)
         ) or (isinstance(items, list) and any(_evidence_boxed(i) for i in items)):
             return None
-    return "unsupported"
+    return UnverifiableReason.UNSUPPORTED
 
 
 def drop_unboxed_values(values: dict[str, Any], *, keep_unboxed: bool = False) -> UnboxedResult:
@@ -480,18 +494,18 @@ def drop_unboxed_values(values: dict[str, Any], *, keep_unboxed: bool = False) -
             path: reason
             for path, leaf in walk_all_leaves(values)
             if (reason := _unverifiable(leaf, values)) is not None
-            and not (keep_unboxed and reason == "unboxed")
+            and not (keep_unboxed and reason == UnverifiableReason.UNBOXED)
         }
         if not marks:
             break
         pruned = _prune_marked(values, marks)
         for path_text, reason in pruned.dropped:
-            if reason == "unboxed":
+            if reason == UnverifiableReason.UNBOXED:
                 unboxed += 1
                 dropped_paths.append(path_text)
             else:
                 unsupported += 1
-                dropped_paths.append(f"{path_text} (unsupported)")
+                dropped_paths.append(f"{path_text} ({UnverifiableReason.UNSUPPORTED})")
         dropped_inputs += _remap_inputs(values, pruned.removed, pruned.removed_index)
     return UnboxedResult(unboxed, dropped_inputs, dropped_paths, unsupported)
 
@@ -510,16 +524,16 @@ def unboxed_value_paths(values: dict[str, Any]) -> list[str]:
 class _Pruned(NamedTuple):
     removed: set[LeafPath]
     removed_index: dict[LeafPath, list[int]]
-    dropped: list[tuple[str, str]]  # ("path=text", reason) per removed leaf
+    dropped: list[tuple[str, UnverifiableReason]]  # ("path=text", reason) per removed leaf
 
 
-def _prune_marked(values: dict[str, Any], marks: dict[LeafPath, str]) -> _Pruned:
+def _prune_marked(values: dict[str, Any], marks: dict[LeafPath, UnverifiableReason]) -> _Pruned:
     """Remove the leaves at the *marks* paths, and any row or section that
     leaves empty, in place. Returns what was removed (in pre-removal paths),
     the removed indices of each list, and each removed leaf with its reason."""
     removed: set[LeafPath] = set()
     removed_index: dict[LeafPath, list[int]] = {}
-    dropped: list[tuple[str, str]] = []
+    dropped: list[tuple[str, UnverifiableReason]] = []
 
     def prune(node: Any, path: LeafPath) -> bool:
         if isinstance(node, dict):
