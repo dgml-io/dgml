@@ -1158,6 +1158,92 @@ def test_self_verifying_extractor_keeps_its_boxes_and_reports_the_counts(
     assert result.stats["matching"]["dropped_unboxed_values"] == 0
 
 
+@pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.parametrize("keep", [False, True])
+def test_keep_unboxed_values_treats_an_extractors_unboxed_value_as_dgmls_own(
+    workspace: Workspace, fake: str, keep: bool, batch: bool
+) -> None:
+    """A box the text-layer check rejects leaves the extractor's value with a
+    page and no box, and it meets the drop dgml's own values meet: dropped and
+    listed by default; with ``keep_unboxed_values``, written without dg:origin
+    and listed as kept."""
+    fid = "f1aaaaaaaaaa"
+    ds_id = _seed(workspace, fid)
+    FakeExtractor.outputs[fid] = ExtractorOutput(
+        values={"title": {"text": "Goodbye", "locations": [_loc(box=HELLO_WORLD_BOX)]}}
+    )
+    config = dataclasses.replace(_config(fake), keep_unboxed_values=keep)
+    with patch("litellm.completion", side_effect=AssertionError("no model call expected")):
+        if batch:
+            _backend()
+            many = extract_values_many(
+                workspace, ds_id, [fid], config=config, batch=True, poll_interval_s=0
+            )
+            outcome = many.outcomes[fid]
+            assert not isinstance(outcome, Exception)
+            result = outcome
+        else:
+            result = extract_values(workspace, ds_id, fid, config=config)
+    assert result.extractor == NAME
+    matching = result.stats["matching"]
+    assert matching["rejected_boxes"] == 1
+    xml = workspace.blobs.get_blob(result.xml_key).decode("utf-8")
+    if keep:
+        assert result.values == {"title": {"text": "Goodbye", "locations": [{"page_number": 1}]}}
+        assert "<docset:title>Goodbye</docset:title>" in xml
+        assert (matching["dropped_unboxed_values"], matching["dropped_unboxed"]) == (0, [])
+        assert (matching["kept_unboxed_values"], matching["kept_unboxed"]) == (
+            1,
+            ["title=Goodbye"],
+        )
+    else:
+        assert result.values == {}
+        assert "Goodbye" not in xml
+        assert (matching["dropped_unboxed_values"], matching["dropped_unboxed"]) == (
+            1,
+            ["title=Goodbye"],
+        )
+        assert (matching["kept_unboxed_values"], matching["kept_unboxed"]) == (0, [])
+
+
+def test_keep_unboxed_values_does_not_admit_an_extractors_value_with_no_box(
+    workspace: Workspace, fake: str
+) -> None:
+    """The setting reaches only a value dgml's own check left unboxed. A
+    printed value the extractor returns with a page and no box is refused by
+    validation before the drop, even with the setting on."""
+    fid = "f1aaaaaaaaaa"
+    ds_id = _seed(workspace, fid)
+    FakeExtractor.outputs[fid] = ExtractorOutput(
+        values={"title": {"text": "Hello world", "locations": [{"page_number": 1}]}}
+    )
+    config = dataclasses.replace(_config(fake, fallback=False), keep_unboxed_values=True)
+    with patch("litellm.completion", side_effect=AssertionError("no model call expected")):
+        with pytest.raises(ExtractorOutputInvalid, match=r"title\.locations\[0\]\.bounding_box"):
+            extract_values(workspace, ds_id, fid, config=config)
+    assert not workspace.blobs.blob_exists(layout.dgml_xml_key(ds_id, fid, "doc"))
+
+
+def test_keep_unboxed_values_does_not_keep_an_extractors_value_with_empty_locations(
+    workspace: Workspace, fake: str
+) -> None:
+    """``locations: []`` passes validation (there is no location to check)
+    but names no page, so normalization reads the value as bare: it is
+    dropped as unsupported, and the setting does not keep it."""
+    fid = "f1aaaaaaaaaa"
+    ds_id = _seed(workspace, fid)
+    FakeExtractor.outputs[fid] = ExtractorOutput(
+        values={"title": {"text": "Hello world", "locations": []}}
+    )
+    config = dataclasses.replace(_config(fake), keep_unboxed_values=True)
+    with patch("litellm.completion", side_effect=AssertionError("no model call expected")):
+        result = extract_values(workspace, ds_id, fid, config=config)
+    matching = result.stats["matching"]
+    assert result.values == {}
+    assert matching["dropped_unboxed"] == ["title=Hello world (unsupported)"]
+    assert (matching["unsupported_values"], matching["kept_unboxed"]) == (1, [])
+
+
 def test_provenance_is_normalized_like_the_models(workspace: Workspace, fake: str) -> None:
     """A boxed leaf loses a stray ``method``; an empty ``value`` goes."""
     fid = "f1aaaaaaaaaa"

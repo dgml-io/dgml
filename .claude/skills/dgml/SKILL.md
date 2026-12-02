@@ -888,7 +888,11 @@ the commencement date, keeps its boxes **and** names its `inputs`. A box whose
 words on the page's text layer don't read as its value moves to the nearest exact
 match on its line (`matching.snapped_boxes`) or is stripped
 (`matching.rejected_boxes`), and a printed value left with no box is dropped
-rather than written without `dg:origin` (`matching.dropped_unboxed_values`). Printed
+rather than written without `dg:origin` (`matching.dropped_unboxed_values`),
+a custom extractor's included. With `grounded.keep_unboxed_values = true` it is
+written instead as plain printed text, without `dg:origin`, `inputs` or
+`evidence`, and listed in `matching.kept_unboxed`; the page it names may be one
+the file does not have, so a kept value is no evidence it is on the page. Printed
 text a value used that no schema field extracts comes back as `evidence`
 (`[{text, locations}]`) and is written as an anonymous `dg:chunk` next to the
 field. When writing a derivation `## Prompt:`, prefer making every input it
