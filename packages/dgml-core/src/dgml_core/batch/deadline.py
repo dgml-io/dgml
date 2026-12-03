@@ -96,9 +96,9 @@ def parse_duration(text: str) -> float:
         )
     seconds = float(match.group(1)) * _UNITS[(match.group(2) or "s").lower()]
     if seconds <= 0:
-        raise ValueError(f"a batch deadline must be positive, got {text!r}")
+        raise ValueError(f"a duration must be positive, got {text!r}")
     if seconds > MAX_DEADLINE_S:
-        raise ValueError(f"a batch deadline may be at most 30d, got {text!r}")
+        raise ValueError(f"a duration may be at most 30d, got {text!r}")
     return seconds
 
 

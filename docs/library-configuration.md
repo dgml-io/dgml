@@ -101,7 +101,7 @@ or litellm sends the provider's env-var key to that host; `ollama/` needs none. 
 | Section | TOML table | Notes |
 |---|---|---|
 | `Models(family, light, standard, advanced, expert, anthropic_api_key, google_api_key, openai_api_key)` | `[models]` | `family` expands into the four tiers; an explicit tier (a `Model`) wins. A provider key is written onto the tiers and section models of that provider that carry neither their own key nor an `api_base`; one with no such model is simply unused. |
-| `Grounded(schema_model, values_model, max_tool_iters, values_reasoning_effort, locations_reasoning_effort)` | `[grounded]` | Extraction (`values_model`, advanced tier) and schema generation (`schema_model`, expert tier). |
+| `Grounded(schema_model, values_model, max_tool_iters, values_reasoning_effort, locations_reasoning_effort, call_timeout_seconds)` | `[grounded]` | Extraction (`values_model`, advanced tier) and schema generation (`schema_model`, expert tier). |
 | `Classification(model, max_pages, naming_attempts)` | `[classification]` | Light tier. |
 | `Ocr(provider, max_concurrency, options)` | `[ocr]` | `options` are the provider's own fields, validated by its `parse_config`. |
 | `extractors={name: Extractor(provider, fallback, max_concurrency, options)}` | `[extractors.<name>]` | Custom extractors for value extraction, by the name docsets are bound to (see [custom-extractors.md](custom-extractors.md)); `options` as for `Ocr`. |
@@ -115,6 +115,30 @@ or litellm sends the provider's env-var key to that host; `ollama/` needs none. 
 `Storage` takes a `ProviderSpec` per role, or `Storage.combined(spec)` for one provider serving
 both. Provider options — including credential ones such as `mongo_uri` or
 `aws_secret_access_key` — pass through to the store's `parse_config` untouched.
+
+## Bounding a run's time
+
+An application that runs DGML under an outer limit — a container function, a request deadline —
+wraps the work in `time_limit`, a little below that limit:
+
+```python
+from dgml_core import TimeLimitExceeded, extract_file, time_limit
+
+try:
+    with time_limit(780):  # the function is killed at 800 s
+        extract_file(ws, docset_id, file_id)
+except TimeLimitExceeded:
+    ...  # stopped cleanly: no model request is still running
+```
+
+Every synchronous model call inside the block, through any number of library calls and on the
+pipeline's worker threads, gets only the time that is left: its timeout is capped at it, and a
+failed call is retried only when the time left covers the backoff. When none is left the run raises
+`TimeLimitExceeded` — a `BaseException`, so the pipeline's per-file handlers pass it through —
+with its usage recorded. Nested limits take the earlier one. It is a different setting from
+`Grounded.call_timeout_seconds`, which caps one HTTP attempt and leaves the run unbounded. Work
+that makes no model call (OCR, page rendering) and a batch run's provider wait (`deadline_s`) are
+not bounded by it.
 
 ## The CLI path is unchanged
 

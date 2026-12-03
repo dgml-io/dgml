@@ -805,6 +805,14 @@ Field rules:
   checked by name, not against what the model supports: one the provider
   refuses fails in phase 3, after the values call has been paid for, on the
   first page that needs grounding.
+- `call_timeout_seconds` — optional positive number, default `1800`. The
+  timeout of each HTTP attempt of a synchronous model call schema generation
+  and extraction make (not `--batch` requests). It bounds one attempt, not the
+  call — a timed-out attempt is retried — nor the run. To bound a whole run
+  that executes inside a limited environment, use the global `--time-limit`
+  flag (the library's `dgml_core.time_limit`) instead: every call then gets
+  only the time left, so none is still running, and billing, when the limit
+  passes.
 
 ### `generation` (required for `dgml docset generate`)
 
