@@ -972,6 +972,93 @@ def test_keep_unboxed_drops_a_kept_values_evidence() -> None:
         assert attr not in tag
 
 
+_REJECTED = [{"page_number": 1, "rejected": True}]
+
+
+@pytest.mark.parametrize("keep", [False, True])
+def test_a_value_whose_box_the_text_layer_rejected_is_dropped_even_with_keep_unboxed(
+    keep: bool,
+) -> None:
+    """Phase 1 read 4,100; the page prints 4,000 and verify_boxes rejected the
+    box drawn on it. The page contradicted the value, so keep_unboxed (for
+    values grounding never boxed) does not keep it; a never-boxed value
+    beside it is kept."""
+    values: dict[str, Any] = {
+        "Total": {"text": "4,100", "locations": [dict(loc) for loc in _REJECTED]},
+        "Scanned": {"text": "Acme", "locations": _NO_BOX},
+    }
+    result = drop_unboxed_values(values, keep_unboxed=keep)
+    if keep:
+        assert result == (1, 0, ["Total=4,100"], 0)
+        assert values == {"Scanned": {"text": "Acme", "locations": _NO_BOX}}
+        assert unboxed_value_paths(values) == ["Scanned=Acme"]
+    else:
+        assert result == (2, 0, ["Total=4,100", "Scanned=Acme"], 0)
+        assert values == {}
+
+
+def test_a_rejected_value_keeps_its_inputs_for_the_drop_count() -> None:
+    """A rejected value isn't stripped like a kept one (it is dropped, and its
+    own inputs go with it, uncounted): ``inputs`` counts only what kept
+    values lost."""
+    values: dict[str, Any] = {
+        "Term": {"text": "twelve months", "locations": _BOX},
+        "PeriodStart": {
+            "text": "2024",
+            "locations": [dict(loc) for loc in _REJECTED],
+            "inputs": ["Term"],
+        },
+    }
+    assert drop_unboxed_values(values, keep_unboxed=True) == (1, 0, ["PeriodStart=2024"], 0)
+    assert set(values) == {"Term"}
+
+
+@pytest.mark.parametrize("keep", [False, True])
+def test_the_rejected_marker_is_cleared_from_a_value_that_stays(keep: bool) -> None:
+    """A value with one box rejected and another kept is still boxed and is
+    written; the marker on its page-only location does not survive."""
+    values: dict[str, Any] = {
+        "Name": {"text": "Acme", "locations": _BOX + [dict(loc) for loc in _REJECTED]},
+    }
+    assert drop_unboxed_values(values, keep_unboxed=keep) == (0, 0, [], 0)
+    assert values["Name"]["locations"] == _BOX + _NO_BOX
+
+
+def test_keep_unboxed_drops_the_normalized_value_of_a_partly_printed_value() -> None:
+    """The page prints "3/1"; the year came from Term. Kept with no box, the
+    value loses its inputs and the model's normalized 2024-03-01 with them:
+    dg:value must not state a year nothing printed and nothing cites."""
+    values: dict[str, Any] = {
+        "Term": {"text": "twelve months", "locations": _BOX},
+        "PeriodStart": {
+            "text": "3/1",
+            "value": "2024-03-01",
+            "locations": _NO_BOX,
+            "inputs": ["Term"],
+        },
+    }
+    assert drop_unboxed_values(values, keep_unboxed=True) == (0, 1, [], 0)
+    assert values["PeriodStart"] == {"text": "3/1", "locations": _NO_BOX}
+    xml = standalone_extraction_doc(values, vocab=_term_vocab())
+    tag = _period_start_tag(xml)
+    assert "2024" not in tag
+    for attr in ("dg:inputs", "dg:origin", "dg:method"):
+        assert attr not in tag
+
+
+def test_keep_unboxed_keeps_the_normalized_value_of_a_value_with_nothing_it_used() -> None:
+    """A kept value that had no inputs or evidence was printed whole: its
+    normalized value is the model's reading of that text, and stays."""
+    values: dict[str, Any] = {
+        "Term": {"text": "twelve months", "locations": _BOX},
+        "PeriodStart": {"text": "March 1, 2024", "value": "2024-03-01", "locations": _NO_BOX},
+    }
+    assert drop_unboxed_values(values, keep_unboxed=True) == (0, 0, [], 0)
+    assert values["PeriodStart"]["value"] == "2024-03-01"
+    tag = _period_start_tag(standalone_extraction_doc(values, vocab=_term_vocab()))
+    assert 'dg:value="2024-03-01"' in tag
+
+
 def test_unprinted_and_partly_boxed_values_are_kept() -> None:
     values: dict[str, Any] = {
         "Name": {"text": "Acme", "locations": _BOX},

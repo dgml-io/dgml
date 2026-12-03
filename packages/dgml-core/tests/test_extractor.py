@@ -1160,13 +1160,13 @@ def test_self_verifying_extractor_keeps_its_boxes_and_reports_the_counts(
 
 @pytest.mark.parametrize("batch", [False, True])
 @pytest.mark.parametrize("keep", [False, True])
-def test_keep_unboxed_values_treats_an_extractors_unboxed_value_as_dgmls_own(
+def test_an_extractors_value_whose_box_is_rejected_is_dropped_even_with_keep_unboxed(
     workspace: Workspace, fake: str, keep: bool, batch: bool
 ) -> None:
     """A box the text-layer check rejects leaves the extractor's value with a
-    page and no box, and it meets the drop dgml's own values meet: dropped and
-    listed by default; with ``keep_unboxed_values``, written without dg:origin
-    and listed as kept."""
+    page and no box: dropped and listed, as dgml's own are. The page's words
+    contradicted it, so ``keep_unboxed_values`` (for values grounding never
+    boxed) does not keep it."""
     fid = "f1aaaaaaaaaa"
     ds_id = _seed(workspace, fid)
     FakeExtractor.outputs[fid] = ExtractorOutput(
@@ -1188,22 +1188,13 @@ def test_keep_unboxed_values_treats_an_extractors_unboxed_value_as_dgmls_own(
     matching = result.stats["matching"]
     assert matching["rejected_boxes"] == 1
     xml = workspace.blobs.get_blob(result.xml_key).decode("utf-8")
-    if keep:
-        assert result.values == {"title": {"text": "Goodbye", "locations": [{"page_number": 1}]}}
-        assert "<docset:title>Goodbye</docset:title>" in xml
-        assert (matching["dropped_unboxed_values"], matching["dropped_unboxed"]) == (0, [])
-        assert (matching["kept_unboxed_values"], matching["kept_unboxed"]) == (
-            1,
-            ["title=Goodbye"],
-        )
-    else:
-        assert result.values == {}
-        assert "Goodbye" not in xml
-        assert (matching["dropped_unboxed_values"], matching["dropped_unboxed"]) == (
-            1,
-            ["title=Goodbye"],
-        )
-        assert (matching["kept_unboxed_values"], matching["kept_unboxed"]) == (0, [])
+    assert result.values == {}
+    assert "Goodbye" not in xml
+    assert (matching["dropped_unboxed_values"], matching["dropped_unboxed"]) == (
+        1,
+        ["title=Goodbye"],
+    )
+    assert (matching["kept_unboxed_values"], matching["kept_unboxed"]) == (0, [])
 
 
 def test_keep_unboxed_values_does_not_admit_an_extractors_value_with_no_box(

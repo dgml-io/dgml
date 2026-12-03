@@ -289,10 +289,10 @@ box verification: where the page has a text layer, the words under each box
 must read as the leaf's `text` (letters and digits, case-insensitive); a box
 that does not is moved to the one exact match on its line or rejected, and a
 printed value left with no box is dropped, as dgml's own are (listed in
-`dropped_unboxed`). With `grounded.keep_unboxed_values = true` it is written
-instead, without `dg:origin`, `inputs` or `evidence`, and listed in
-`kept_unboxed`. The stats count `snapped_boxes`, `rejected_boxes`,
-`dropped_unboxed_values` and `kept_unboxed_values`. A rejected box is the only
+`dropped_unboxed`). `grounded.keep_unboxed_values` does not keep it: that
+setting keeps values grounding never boxed, not values the page's own text
+contradicted. The stats count `snapped_boxes`, `rejected_boxes` and
+`dropped_unboxed_values`. A rejected box is the only
 way a printed value of yours reaches that step with no box: one returned
 without a box fails rule 4, and `locations: []` names no page, so the value
 reads as bare and is dropped as unsupported. An extractor that checks its
