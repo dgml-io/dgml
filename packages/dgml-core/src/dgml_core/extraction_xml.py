@@ -56,6 +56,7 @@ from __future__ import annotations
 
 import re
 from decimal import Decimal, InvalidOperation
+from enum import StrEnum
 from typing import Any, NamedTuple
 
 from lxml import etree  # type: ignore[import-untyped]
@@ -76,6 +77,7 @@ from .dg_refs import (
 from .extraction_schema import Tag, Vocabulary, parse_invariant, resolve_invariant_path
 from .generation.semantic_transform import _detect_value_type
 from .matching import (
+    REJECTED_KEY,
     LeafPath,
     get_at_path,
     is_unprinted_leaf,
@@ -416,14 +418,27 @@ def verify_input_citations(values: dict[str, Any]) -> CitationResult:
     return CitationResult(repaired, dropped)
 
 
-# ── printed values grounding couldn't box are dropped ────────────────────────
+# ── printed values grounding couldn't box are dropped (or kept, by setting) ──
+
+
+class UnverifiableReason(StrEnum):
+    """Why a value can't be verified (:func:`_unverifiable`), and so why
+    :func:`drop_unboxed_values` removes it: ``UNBOXED`` a printed value
+    grounding found no box for (kept instead with ``keep_unboxed``, unless
+    the text layer rejected its box), ``UNSUPPORTED`` a value with no box, no
+    default and nothing it used. An unsupported value is listed in
+    ``dropped_unboxed`` as ``"path=text (unsupported)"``."""
+
+    UNBOXED = "unboxed"
+    UNSUPPORTED = "unsupported"
 
 
 class UnboxedResult(NamedTuple):
     """What :func:`drop_unboxed_values` removed: printed values with no box
     (``values``), unprinted values with nothing to verify them by
-    (``unsupported``), inputs that named a removed value (``inputs``), and
-    each removed value as ``"path=text"`` (``paths``)."""
+    (``unsupported``), inputs that named a removed value plus the inputs and
+    evidence items a value kept with no box lost (``inputs``), and each
+    removed value as ``"path=text"`` (``paths``)."""
 
     values: int
     inputs: int
@@ -431,14 +446,14 @@ class UnboxedResult(NamedTuple):
     unsupported: int = 0
 
 
-def _unverifiable(leaf: dict[str, Any], values: dict[str, Any]) -> str | None:
-    """Why *leaf* can't be written, or ``None`` when it can: ``"unboxed"``
-    for a printed value no box was found for, ``"unsupported"`` for a value
+def _unverifiable(leaf: dict[str, Any], values: dict[str, Any]) -> UnverifiableReason | None:
+    """Why *leaf* can't be written, or ``None`` when it can: ``UNBOXED``
+    for a printed value no box was found for, ``UNSUPPORTED`` for a value
     with no box, no default, and nothing it used (no resolvable input and no
     boxed evidence) — the model returned it bare, or claimed a calculation
     or inference and named nothing."""
     if "locations" in leaf:
-        return "unboxed" if _origin_from_locations(leaf["locations"]) is None else None
+        return UnverifiableReason.UNBOXED if _is_unboxed(leaf) else None
     method = leaf.get("method")
     if method == ValueMethod.DEFAULTED:
         return None
@@ -449,10 +464,10 @@ def _unverifiable(leaf: dict[str, Any], values: dict[str, Any]) -> str | None:
             isinstance(refs, list) and any(_resolvable_input(values, r) is not None for r in refs)
         ) or (isinstance(items, list) and any(_evidence_boxed(i) for i in items)):
             return None
-    return "unsupported"
+    return UnverifiableReason.UNSUPPORTED
 
 
-def drop_unboxed_values(values: dict[str, Any]) -> UnboxedResult:
+def drop_unboxed_values(values: dict[str, Any], *, keep_unboxed: bool = False) -> UnboxedResult:
     """Remove every value that can't be verified, in place.
 
     Every value written must be checkable: a printed value (one with
@@ -468,42 +483,122 @@ def drop_unboxed_values(values: dict[str, Any]) -> UnboxedResult:
     shifts the ones after it, so every remaining ``inputs`` path is
     re-indexed; an input naming a removed value is dropped. That can leave
     another value with nothing it used, so this repeats until nothing more is
-    removed."""
+    removed.
+
+    With *keep_unboxed*, a printed value with no box stays and is written
+    without ``dg:origin`` (:func:`unboxed_value_paths` lists them); only
+    unsupported values are removed, and a value whose box the page's text
+    layer rejected (a location marked ``REJECTED_KEY`` by
+    :func:`~dgml_core.matching.verify_boxes`): the page contradicted it, so
+    it is dropped as without the setting. A kept value loses its ``inputs``
+    and its ``evidence``, counted in ``inputs`` like any other dropped input:
+    with ``dg:inputs`` (naming an input, or the ``dg:chunk`` of a boxed
+    evidence item) and neither ``dg:origin`` nor ``dg:method``, a value
+    printed in part would read as an inferred judgment. If it had either, its
+    normalized ``value`` goes too, since what completed it may have supplied
+    it (a year the page didn't print): ``dg:value`` is then normalized from
+    the printed text alone. So it is written as a plain printed value, with
+    no provenance.
+
+    The ``REJECTED_KEY`` marker is removed from every location that
+    remains."""
     unboxed = unsupported = dropped_inputs = 0
     dropped_paths: list[str] = []
+    if keep_unboxed:
+        dropped_inputs += _strip_unboxed_provenance(values)
     while True:
         marks = {
             path: reason
             for path, leaf in walk_all_leaves(values)
             if (reason := _unverifiable(leaf, values)) is not None
+            and not (
+                keep_unboxed and reason == UnverifiableReason.UNBOXED and not _box_rejected(leaf)
+            )
         }
         if not marks:
             break
         pruned = _prune_marked(values, marks)
         for path_text, reason in pruned.dropped:
-            if reason == "unboxed":
+            if reason == UnverifiableReason.UNBOXED:
                 unboxed += 1
                 dropped_paths.append(path_text)
             else:
                 unsupported += 1
-                dropped_paths.append(f"{path_text} (unsupported)")
+                dropped_paths.append(f"{path_text} ({UnverifiableReason.UNSUPPORTED})")
         dropped_inputs += _remap_inputs(values, pruned.removed, pruned.removed_index)
+    _clear_rejected_marks(values)
     return UnboxedResult(unboxed, dropped_inputs, dropped_paths, unsupported)
+
+
+def unboxed_value_paths(values: dict[str, Any]) -> list[str]:
+    """Each printed value in *values* with no box, as ``"path=text"``: what
+    :func:`drop_unboxed_values` kept with ``keep_unboxed`` (none after a drop
+    without it)."""
+    return [
+        f"{path_to_str(path)}={leaf.get('text')}"
+        for path, leaf in walk_all_leaves(values)
+        if _is_unboxed(leaf)
+    ]
+
+
+def _is_unboxed(leaf: dict[str, Any]) -> bool:
+    """True for a printed value (one with ``locations``) with no usable box."""
+    return "locations" in leaf and _origin_from_locations(leaf["locations"]) is None
+
+
+def _box_rejected(leaf: dict[str, Any]) -> bool:
+    """True when a location of *leaf* lost its box to the text-layer check."""
+    locations = leaf.get("locations")
+    return isinstance(locations, list) and any(
+        isinstance(loc, dict) and loc.get(REJECTED_KEY) for loc in locations
+    )
+
+
+def _clear_rejected_marks(values: dict[str, Any]) -> None:
+    """Remove the ``REJECTED_KEY`` marker from every location, in place."""
+    for _path, leaf in walk_all_leaves(values):
+        locations = leaf.get("locations")
+        if isinstance(locations, list):
+            for loc in locations:
+                if isinstance(loc, dict):
+                    loc.pop(REJECTED_KEY, None)
+
+
+def _strip_unboxed_provenance(values: dict[str, Any]) -> int:
+    """Remove ``inputs`` and ``evidence`` from every printed value with no
+    box (and, when it had either, its normalized ``value``), in place, and
+    return how many inputs and evidence items went: what a value
+    :func:`drop_unboxed_values` keeps with no box gives up. A value whose box
+    the text layer rejected is left alone: it is dropped, not kept."""
+    stripped = 0
+    for _path, leaf in walk_all_leaves(values):
+        if not _is_unboxed(leaf) or _box_rejected(leaf):
+            continue
+        completed = False
+        for key in ("inputs", "evidence"):
+            if key in leaf:
+                completed = True
+                entries = leaf.pop(key)
+                if isinstance(entries, list):
+                    stripped += len(entries)
+        if completed:
+            leaf.pop("value", None)
+    return stripped
 
 
 class _Pruned(NamedTuple):
     removed: set[LeafPath]
     removed_index: dict[LeafPath, list[int]]
-    dropped: list[tuple[str, str]]  # ("path=text", reason) per removed leaf
+    dropped: list[tuple[str, UnverifiableReason]]  # ("path=text", reason) per removed leaf
 
 
-def _prune_marked(values: dict[str, Any], marks: dict[LeafPath, str]) -> _Pruned:
+def _prune_marked(values: dict[str, Any], marks: dict[LeafPath, UnverifiableReason]) -> _Pruned:
     """Remove the leaves at the *marks* paths, and any row or section that
     leaves empty, in place. Returns what was removed (in pre-removal paths),
     the removed indices of each list, and each removed leaf with its reason."""
     removed: set[LeafPath] = set()
     removed_index: dict[LeafPath, list[int]] = {}
-    dropped: list[tuple[str, str]] = []
+    dropped: list[tuple[str, UnverifiableReason]] = []
 
     def prune(node: Any, path: LeafPath) -> bool:
         if isinstance(node, dict):
