@@ -371,6 +371,7 @@ def test_load_config_defaults(workspace: Workspace) -> None:
     # Unset, the values reasoning effort is the module's measured default.
     assert config.values_reasoning_effort == "medium"
     assert config.locations_reasoning_effort == "high"
+    assert config.call_timeout_seconds == 1800
     assert config.keep_unboxed_values is False
 
 
@@ -884,6 +885,32 @@ def test_load_config_reads_locations_reasoning_effort(
     assert load_grounded_config(workspace).locations_reasoning_effort == expected
 
 
+def test_load_config_reads_call_timeout_seconds(workspace: Workspace) -> None:
+    _write_grounded_config(
+        workspace,
+        {
+            "schema_model": DEFAULT_SCHEMA_MODEL,
+            "values_model": DEFAULT_VALUES_MODEL,
+            "call_timeout_seconds": 600,
+        },
+    )
+    assert load_grounded_config(workspace).call_timeout_seconds == 600.0
+
+
+@pytest.mark.parametrize("raw", [0, -1, 0.0, True, "600"])
+def test_load_config_rejects_a_bad_call_timeout_seconds(workspace: Workspace, raw: Any) -> None:
+    _write_grounded_config(
+        workspace,
+        {
+            "schema_model": DEFAULT_SCHEMA_MODEL,
+            "values_model": DEFAULT_VALUES_MODEL,
+            "call_timeout_seconds": raw,
+        },
+    )
+    with pytest.raises(GroundedConfigInvalid, match="call_timeout_seconds"):
+        load_grounded_config(workspace)
+
+
 def test_load_config_reads_keep_unboxed_values(workspace: Workspace) -> None:
     _write_grounded_config(
         workspace,
@@ -950,6 +977,108 @@ def test_locations_effort_default_sends_no_reasoning_effort(workspace: Workspace
     phase1, phase3 = _extract_with_grounding_call(workspace, config)
     assert phase1.kwargs["reasoning_effort"] == "medium"
     assert "reasoning_effort" not in phase3.kwargs
+
+
+def test_call_timeout_defaults_on_both_extraction_calls(workspace: Workspace) -> None:
+    """Unset, ``call_timeout_seconds`` leaves value extraction and location
+    grounding on the module default."""
+    config = GroundedConfig(schema_model=DEFAULT_SCHEMA_MODEL, values_model=DEFAULT_VALUES_MODEL)
+    phase1, phase3 = _extract_with_grounding_call(workspace, config)
+    assert (phase1.kwargs["timeout"], phase3.kwargs["timeout"]) == (1800, 1800)
+
+
+def test_configured_call_timeout_reaches_both_extraction_calls(workspace: Workspace) -> None:
+    """``call_timeout_seconds`` is the timeout of value extraction (phase 1)
+    and of location grounding (phase 3)."""
+    config = GroundedConfig(
+        schema_model=DEFAULT_SCHEMA_MODEL,
+        values_model=DEFAULT_VALUES_MODEL,
+        call_timeout_seconds=600.0,
+    )
+    phase1, phase3 = _extract_with_grounding_call(workspace, config)
+    assert (phase1.kwargs["timeout"], phase3.kwargs["timeout"]) == (600.0, 600.0)
+
+
+def _seed_grounding_extraction(workspace: Workspace) -> tuple[str, str]:
+    """The setup of :func:`_extract_with_grounding_call`: a file whose value
+    phase 2 cannot match, so phase 1 and phase 3 both call the model."""
+    fid = "f1aaaaaaaaaa"
+    _seed_file(workspace, fid)
+    _seed_page_text(workspace, fid, page=1)
+    _seed_page_image(workspace, fid, 1)
+    ds_id, _ = _seed_docset_with_schema(workspace, fid)
+    return ds_id, fid
+
+
+def _grounding_replies() -> list[Any]:
+    phase1_values = {"title": {"text": "Goodnight", "locations": [{"page_number": 1}]}}
+    phase3_args = {"locations": [{"id": "a", "bounding_boxes": [[100, 56, 200, 76]]}]}
+    return [
+        _tool_call_response("submit_values", {"values": phase1_values}, call_id="p1"),
+        _tool_call_response("submit_locations", phase3_args, call_id="p3"),
+    ]
+
+
+def test_a_time_limit_spans_both_extraction_calls(
+    workspace: Workspace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Under ``time_limit``, phase 3 gets what phase 1 left, not a fresh
+    ``call_timeout_seconds`` — and phase 3 runs on the page pool's worker
+    threads, so the cap there shows the limit reached them."""
+    from dgml_core import time_limit, time_limits
+
+    now = [0.0]
+    monkeypatch.setattr(time_limits, "_now", lambda: now[0])
+    replies = _grounding_replies()
+
+    def completion(**_kwargs: Any) -> Any:
+        now[0] += 300.0  # each call takes five minutes
+        return replies.pop(0)
+
+    ds_id, fid = _seed_grounding_extraction(workspace)
+    config = GroundedConfig(
+        schema_model=DEFAULT_SCHEMA_MODEL,
+        values_model=DEFAULT_VALUES_MODEL,
+        call_timeout_seconds=600.0,
+    )
+    with patch("litellm.completion", side_effect=completion) as m, time_limit(780):
+        extract_values(workspace, ds_id, fid, config=config)
+    assert [c.kwargs["timeout"] for c in m.call_args_list] == [600.0, 480.0]
+    from dgml_core.extraction import get_extracted_values
+
+    assert get_extracted_values(workspace, ds_id, fid)["title"]["text"] == "Goodnight"
+
+
+def test_a_time_limit_that_runs_out_stops_the_extraction(
+    workspace: Workspace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Phase 1 uses up the limit: phase 3 is never sent, and the extraction
+    raises TimeLimitExceeded rather than soft-failing the page and writing a
+    partial result as if the run had finished."""
+    from dgml_core import TimeLimitExceeded, time_limit, time_limits
+
+    now = [0.0]
+    monkeypatch.setattr(time_limits, "_now", lambda: now[0])
+    replies = _grounding_replies()
+
+    def completion(**_kwargs: Any) -> Any:
+        now[0] += 800.0
+        return replies.pop(0)
+
+    ds_id, fid = _seed_grounding_extraction(workspace)
+    config = GroundedConfig(schema_model=DEFAULT_SCHEMA_MODEL, values_model=DEFAULT_VALUES_MODEL)
+    with (
+        patch("litellm.completion", side_effect=completion) as m,
+        time_limit(780),
+        pytest.raises(TimeLimitExceeded),
+    ):
+        extract_values(workspace, ds_id, fid, config=config)
+    assert m.call_count == 1
+    from dgml_core.errors import DgmlNotFound
+    from dgml_core.extraction import get_extracted_values
+
+    with pytest.raises(DgmlNotFound):  # nothing written for the pair
+        get_extracted_values(workspace, ds_id, fid)
 
 
 @pytest.mark.parametrize("locations_effort", ["low", None])

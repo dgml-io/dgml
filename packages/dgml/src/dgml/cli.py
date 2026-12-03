@@ -69,6 +69,7 @@ from dgml_core.errors import (
     MissingExtra,
     NoExistingDocSets,
     StorageBackendMismatch,
+    TimeLimitExceeded,
     ValuesNotFound,
     WorkspaceNotInitialized,
     short_error_message,
@@ -97,6 +98,7 @@ from dgml_core.storage_resolve import (
     storage_fingerprint_pair,
 )
 from dgml_core.text_extraction import TextMode
+from dgml_core.time_limits import time_limit
 from dgml_core.workspace_create import create_workspace
 from dgml_core.workspace_id import ID_SHAPE, is_workspace_id
 from dgml_core.workspaces_resolve import default_workspaces_store
@@ -233,6 +235,16 @@ _VERBOSE_HELP = (
     "notices). Default off so stderr stays reserved for error envelopes and "
     "warnings. DGML_DEBUG=1 in the environment has the same effect."
 )
+_TIME_LIMIT_HELP = (
+    "Stop the command once this much time has passed: a number of seconds or a "
+    "duration such as 90s, 13m or 2h. Every model call the command makes gets only "
+    "the time left (its timeout is capped at it, and a failed call is retried only "
+    "if the time left covers the wait), so no request is still running, and "
+    "billing, when the limit passes; the command then fails with "
+    "TIME_LIMIT_EXCEEDED. Work that makes no model call (OCR, page rendering) is "
+    "not interrupted, and a --batch run's wait on the provider has its own "
+    "--batch-deadline. Default: no limit."
+)
 _DEBUG_HELP = (
     "Keep intermediate pipeline files in the workspace and record LLM cost/token "
     "telemetry to usage.jsonl: the `docset generate` cache/ and "
@@ -254,13 +266,13 @@ _EXTRACTOR_FLAG_HELP = (
 
 
 def _add_global_flags(parser: argparse.ArgumentParser, *, suppress: bool) -> None:
-    """Declare the global flags (`--workspace`, `--workspace-config`, `--format`,
-    `--verbose`, `--debug`) in one place. ``suppress=False`` (top-level parser) gives
-    them their real defaults; ``suppress=True`` (the shared parent threaded into every
-    subparser) uses ``SUPPRESS`` so an omitted flag after the subcommand leaves
-    the namespace untouched, letting the top-level default stand instead of
-    clobbering it. Declaring both from one function keeps the two positions'
-    metadata (choices/help) from drifting on a public-contract surface.
+    """Declare the global flags (`--workspace`, `--workspace-config`, `--format`, `--verbose`,
+    `--debug`, `--time-limit`) in one place. ``suppress=False`` (top-level parser) gives them
+    their real defaults; ``suppress=True`` (the shared parent threaded into every subparser)
+    uses ``SUPPRESS`` so an omitted flag after the subcommand leaves the namespace untouched,
+    letting the top-level default stand instead of clobbering it. Declaring both from one
+    function keeps the two positions' metadata (choices/help) from drifting on a public-contract
+    surface.
 
     ``--workspace-config`` is spelled in full rather than ``--config`` because
     ``dgml cluster --config`` already exists: a global ``--config`` would collide with
@@ -301,6 +313,12 @@ def _add_global_flags(parser: argparse.ArgumentParser, *, suppress: bool) -> Non
         action="store_true",
         default=argparse.SUPPRESS if suppress else False,
         help=_DEBUG_HELP,
+    )
+    parser.add_argument(
+        "--time-limit",
+        metavar="DURATION",
+        default=argparse.SUPPRESS if suppress else None,
+        help=_TIME_LIMIT_HELP,
     )
 
 
@@ -1617,27 +1635,10 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         _reject_retired_config_flag(args)
-        # `init` manages only the user-level config; `workspace create` is what
-        # actually builds the workspace — so both run before the workspace exists
-        # and get `resolve` (which only answers "which workspace") rather than
-        # `open` (which also migrates it, and requires it to be initialized).
-        if args.command in ("init", "workspace"):
-            ws = Workspace.resolve(args.workspace)
-        else:
-            try:
-                ws = Workspace.open(args.workspace)
-            except WorkspaceNotInitialized as exc:
-                # Re-raised with remedies the library cannot offer: every one of them
-                # is a `dgml` command, and which of them applies depends on how this
-                # invocation addressed the workspace (see `_uninitialized_message`).
-                raise WorkspaceNotInitialized(
-                    _uninitialized_message(
-                        exc.workspace, from_default=_root_is_the_cwd_default(args)
-                    ),
-                    workspace=exc.workspace,
-                ) from exc
-            _warn_if_config_declares_workspaces(ws)
-        return _dispatch_with_job(args, ws, fmt)
+        with time_limit(_time_limit_seconds(args)):
+            return _open_and_dispatch(args, fmt)
+    except TimeLimitExceeded as exc:
+        return _emit_error(exc.code, str(exc), fmt)
     except DgmlError as exc:
         return _emit_error(exc.code, str(exc), fmt)
     except Exception as exc:
@@ -1650,6 +1651,43 @@ def main(argv: list[str] | None = None) -> int:
         if _verbose_enabled(args):
             traceback.print_exc()
         return _emit_error("INTERNAL_ERROR", short_error_message(exc), fmt)
+
+
+def _time_limit_seconds(args: argparse.Namespace) -> float | None:
+    """``--time-limit`` in seconds, or None when not given (INVALID_ARGUMENT
+    for a value that is not a positive duration)."""
+    spec = getattr(args, "time_limit", None)
+    if spec is None:
+        return None
+    from dgml_core.batch import parse_duration
+
+    try:
+        return parse_duration(spec)
+    except ValueError as exc:
+        raise InvalidArgument(f"--time-limit: {exc}") from None
+
+
+def _open_and_dispatch(args: argparse.Namespace, fmt: str) -> int:
+    """Resolve or open the workspace *args* addresses and run its command."""
+    # `init` manages only the user-level config; `workspace create` is what
+    # actually builds the workspace — so both run before the workspace exists
+    # and get `resolve` (which only answers "which workspace") rather than
+    # `open` (which also migrates it, and requires it to be initialized).
+    if args.command in ("init", "workspace"):
+        ws = Workspace.resolve(args.workspace)
+    else:
+        try:
+            ws = Workspace.open(args.workspace)
+        except WorkspaceNotInitialized as exc:
+            # Re-raised with remedies the library cannot offer: every one of them
+            # is a `dgml` command, and which of them applies depends on how this
+            # invocation addressed the workspace (see `_uninitialized_message`).
+            raise WorkspaceNotInitialized(
+                _uninitialized_message(exc.workspace, from_default=_root_is_the_cwd_default(args)),
+                workspace=exc.workspace,
+            ) from exc
+        _warn_if_config_declares_workspaces(ws)
+    return _dispatch_with_job(args, ws, fmt)
 
 
 # Tier → the tasks it drives. Shown as inline comments in `dgml init`'s stderr
@@ -2688,7 +2726,9 @@ def _dispatch_with_job(args: argparse.Namespace, ws: Workspace, fmt: str) -> int
         job = _left_behind(session)
         deadline = _deadline_block(session)
         _flush_job_capture(_end_job_capture(), fmt, job=None, deadline=deadline)
-        if isinstance(exc, DgmlError) and (job is not None or deadline is not None):
+        if isinstance(exc, DgmlError | TimeLimitExceeded) and (
+            job is not None or deadline is not None
+        ):
             # The failure's envelope names the job left behind and the deadline
             # block (possibly_double_billed, a settling job's id): with no
             # payload, it is the only place an agent can learn them.

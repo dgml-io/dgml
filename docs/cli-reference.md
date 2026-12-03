@@ -60,6 +60,7 @@ or after a command group (`dgml docset --format text list`).
 | `--format`       | `json` (default) or `text`. |
 | `--verbose`      | Emit informational diagnostics (INFO-level log lines) to stderr: hybrid text-mode warnings (digital/OCR conflicts, OCR misses) and the per-page merge summary, per-page style-annotation failures, workspace-upgrade notices, and the `docset generate` pipeline's progress lines. Off by default, so stderr carries only error envelopes and warnings. `DGML_DEBUG=1` in the environment has the same effect (plus the full traceback on an uncaught error, which `--verbose` also shows). |
 | `--debug`        | Keep intermediate debug files in the workspace **and** record LLM cost/token telemetry to `<workspace>/usage.jsonl`. Off by default, so only final files (and the small functional cache the next run reloads) are kept. With `--debug` off: no `usage.jsonl` rows are written for **any** operation (classify, cluster, transcribe, label, links, schema/value extraction, hybrid merge); `docset generate` skips the debug-only `cache/` artifacts (raw LLM dumps, `*.concept.xml`/`*.semantic.xml`, prompt listings) and `coverage_report.json`; the in-place grounding pass skips the `<stem>.dgml.grounding_stats.json` sidecar; and a value extraction skips the per-file `extraction_stats.json`. The functional `cache/` files (`*_blocks.json`, `label_*_cNN_raw.json`, `concept_roster.json`) are **always** written — incremental generation reloads them. Pass `--debug` to retain the debug artifacts and log usage. (Coverage summaries still print on stderr under `--verbose` either way.) `--debug` does not change log output — log verbosity is `--verbose` / `DGML_DEBUG=1`. In the library these are separate switches, all off by default: `debug` keeps the generation artifacts, `write_stats` the stats files, and `record_usage` logs usage. |
+| `--time-limit DURATION` | Stop the command once this much time has passed — seconds (`780`) or a duration (`90s`, `13m`, `2h`; at most `30d`). One limit covers the whole command, however many model calls it makes: each call gets only the time left (its timeout is capped at it, the provider SDK's own retries are turned off, and a failed call is retried only when the time left covers the backoff), so no request is still running — and billing — when the limit passes. The command then fails with `TIME_LIMIT_EXCEEDED` instead of soft-failing the file it was on; whatever earlier files wrote stays written. Set it below an outer limit you run under (a container function's, a job scheduler's) so the command stops cleanly before being killed mid-request. Not bounded: work that makes no model call (OCR, page rendering, storage) and a `--batch` run's wait on the provider, which has `--batch-deadline`; a `--batch` job stopped by the limit is kept for `dgml batch resume`, like an interrupted one. Default: no limit. A bad value is `INVALID_ARGUMENT`. In the library: `with dgml_core.time_limit(seconds): …`. |
 
 ## Workspace commands
 
@@ -1506,10 +1507,12 @@ Two formats are involved:
 The LLM is configurable like every other model-using command — via the
 `grounded` section of the workspace `config.toml` (`schema_model`,
 `values_model`, `values_reasoning_effort`, `locations_reasoning_effort`, API
-keys, `max_tool_iters`), with per-call overrides on the commands below.
+keys, `max_tool_iters`, `call_timeout_seconds`), with per-call overrides on the
+commands below (`call_timeout_seconds` is config-only; the global `--time-limit`
+bounds a whole command).
 `keep_unboxed_values` (under "Value provenance" below) has no per-call
-override: it is set in the `[grounded]` table, or by a library caller with
-`Grounded(keep_unboxed_values=True)`.
+override either: it is set in the `[grounded]` table, or by a library caller
+with `Grounded(keep_unboxed_values=True)`.
 
 ### `dgml extraction generate-schema <docset_id> [--from-file ID ...] [--schema-model M] [--batch]`
 
@@ -3590,6 +3593,7 @@ envelope). **Hard** = emitted as the stderr `error` envelope with exit `1`;
 | `PDF_CONFIG_INVALID` | hard | The `pdf` config section is malformed (unknown provider or stray key). |
 | `PDF_SLICE_FAILED` | soft | A PDF page-slice operation failed during generation (bad page range, or a backend error). |
 | `TEXT_EXTRACTION_FAILED` | soft | pdfminer.six extracted no digital text; recorded (`text_extraction_error`). |
+| `TIME_LIMIT_EXCEEDED` | hard | The command's `--time-limit` (the library's `dgml_core.time_limit`) ran out: no time was left for the next model call, or to retry one that failed. Nothing is left running; files finished before it keep what they wrote, and a `--batch` job is kept for `dgml batch resume`. Raised as `dgml_core.TimeLimitExceeded`, a `BaseException` (like `BatchPending`), so per-file `except Exception` handlers do not swallow it. |
 | `CORRUPT_METADATA` | hard / soft | A `file.json`/`docset.json` is not valid JSON (also reported by `dgml check`). |
 | `STORAGE_CONFIG_INVALID` | hard | A `[storage]` / `[storage.<name>]` table is malformed, or `--storage NAME` names a service that isn't configured. (A workspace with **no** config reports `WORKSPACE_NOT_INITIALIZED` instead — having a config is what being a workspace means.) |
 | `STORAGE_PROVIDER_UNRESOLVABLE` | hard | A storage `provider` dotted path (`module:Class`) can't be imported/resolved. |
