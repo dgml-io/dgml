@@ -449,6 +449,28 @@ class BatchPending(BaseException):
         self.requests_in_flight = requests_in_flight
 
 
+class TimeLimitExceeded(BaseException):
+    """The operation's time limit (:func:`dgml_core.time_limit`, the CLI's
+    ``--time-limit``) ran out: no time was left for the next model call, or for
+    retrying one that failed. Raised before the request is sent, or after an
+    attempt the limit cut short, so nothing is left running when it propagates.
+
+    A :class:`BaseException`, like :class:`BatchPending`, so the pipeline's
+    per-file ``except Exception`` catch-alls cannot turn it into a soft
+    per-file error and let the run carry on past its limit. ``limit_s`` is the
+    limit as it was set."""
+
+    code = "TIME_LIMIT_EXCEEDED"
+
+    def __init__(self, limit_s: float) -> None:
+        super().__init__(f"the time limit of {limit_s:g}s ran out")
+        self.limit_s = limit_s
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        # The default rebuilds from ``args`` (the message), not ``limit_s``.
+        return (type(self), (self.limit_s,))
+
+
 class ClassificationConfigMissing(DgmlError):
     code = "CLASSIFICATION_CONFIG_MISSING"
 
@@ -555,6 +577,42 @@ class ValuesExtractionFailed(DgmlError):
     ``usage`` / ``stats`` (see :class:`DgmlError`)."""
 
     code = "VALUES_EXTRACTION_FAILED"
+
+
+class ExtractorConfigInvalid(DgmlError):
+    """An ``[extractors.<name>]`` config table is malformed, has a bad name, or
+    names a class that cannot be imported, is not a
+    :class:`~dgml_core.extractor.ValueExtractor`, or rejects its options. A
+    malformed table is raised at config load, for every table; a class or
+    option problem when a docset bound to the extractor is extracted (the class
+    is imported then, not at load). Never falls back."""
+
+    code = "EXTRACTOR_CONFIG_INVALID"
+
+
+class ExtractorNotConfigured(DgmlError):
+    """A docset names a custom extractor that no ``[extractors.<name>]`` table
+    defines. Raised before the file is read; never falls back."""
+
+    code = "EXTRACTOR_NOT_CONFIGURED"
+
+
+class ExtractorFailed(ValuesExtractionFailed):
+    """A custom extractor raised (or its construction did). A subclass of
+    :class:`ValuesExtractionFailed`, so every caller that handles that class
+    handles this one; with ``fallback = true`` (the default) dgml's own pipeline
+    runs instead and this is only logged."""
+
+    code = "EXTRACTOR_FAILED"
+
+
+class ExtractorOutputInvalid(ValuesExtractionFailed):
+    """A custom extractor returned a tree that fails
+    :func:`dgml_core.extractor.validate_extractor_output`. The message lists up
+    to ten problems, each with its path. Falls back like
+    :class:`ExtractorFailed`."""
+
+    code = "EXTRACTOR_OUTPUT_INVALID"
 
 
 class GroundingFailed(DgmlError):

@@ -83,7 +83,7 @@ at all — see [storage services](#storage-services-storage).
 │       └── inputs/<name>             #   inputs a resumed run restores
 ├── docsets/
 │   └── <docset_id>/                  # generated, or set by `docset create --id`
-│       ├── docset.json               # { id, name, description, key_questions }
+│       ├── docset.json               # { id, name, description, key_questions, extractor }
 │       ├── extraction-schema.rnc      # grounded extraction schema, RELAX NG Compact (optional)
 │       ├── extraction-guidance.md     # docset-level extraction guidance shown to the LLM (optional)
 │       ├── authored-schema.json     # the tag schema a user SUPPLIED via --schema-path (optional)
@@ -725,6 +725,40 @@ Field rules:
 Every other field is passed to the named provider, which declares the keys it
 accepts and rejects the rest — so a custom provider's options go here too.
 
+### `extractors` (optional)
+
+Custom extractors for `dgml extraction extract` (and the auto-extraction on
+assignment), one table per extractor, keyed by its name: a class that replaces
+the three LLM phases for the DocSets bound to that name (`docset.json`
+`extractor`). A DocSet bound to none runs dgml's own pipeline. See
+[custom-extractors.md](custom-extractors.md).
+
+```toml
+[extractors.contract]
+provider = "acme.extractors:ContractExtractor"
+fallback = true
+max_concurrency = 5
+model = "my-model"
+```
+
+The name follows the File and DocSet id rule (3 to 40 lowercase letters,
+digits, hyphens and underscores, starting with a letter or digit), with no
+double underscore and no underscore at the end. Every table is checked when
+the config is loaded, whether a DocSet uses it or not.
+
+Field rules:
+
+- `provider` — required. A dotted `"module.path:ClassName"` naming an
+  `ValueExtractor` subclass. Resolved and validated when the config is loaded.
+- `fallback` — optional, default `true`. Whether a file the extractor fails
+  (an exception, or an invalid tree) is extracted by dgml's own pipeline
+  instead. `false` fails the file with the extractor's error.
+- `max_concurrency` — optional positive int, default 5. Files extracted
+  concurrently by the default `extract_many` under `--batch`.
+
+Every other field is passed to the named class, which declares the keys it
+accepts and rejects the rest.
+
 ### `grounded` (optional, required for `dgml docset schema generate` / `dgml file extract`)
 
 The two models default to tiers — `schema_model` ← `expert`, `values_model` ←
@@ -771,6 +805,25 @@ Field rules:
   checked by name, not against what the model supports: one the provider
   refuses fails in phase 3, after the values call has been paid for, on the
   first page that needs grounding.
+- `call_timeout_seconds` — optional positive number, default `1800`. The
+  timeout of each HTTP attempt of a synchronous model call schema generation
+  and extraction make (not `--batch` requests). It bounds one attempt, not the
+  call — a timed-out attempt is retried — nor the run. To bound a whole run
+  that executes inside a limited environment, use the global `--time-limit`
+  flag (the library's `dgml_core.time_limit`) instead: every call then gets
+  only the time left, so none is still running, and billing, when the limit
+  passes.
+- `keep_unboxed_values` — optional bool, default `false`. When `true`, a
+  printed value grounding found no box for is written without `dg:origin`
+  instead of dropped, and listed in `matching.kept_unboxed`; a value printed in
+  part loses its `inputs`, `evidence` and normalized `value`, so it reads as
+  printed text. A value whose box the text-layer check rejected is still
+  dropped (so a custom extractor's values are unaffected). For
+  scanned pages, where a value phase 1 read can fail to get a box. Such a value
+  can't be checked against the page, and the page it names may be one the file
+  does not have: a kept value is not evidence it was found on the page. No
+  command overrides it; a
+  library caller sets it with `Grounded(keep_unboxed_values=True)`.
 
 ### `generation` (required for `dgml docset generate`)
 
@@ -978,7 +1031,8 @@ Field rules:
     "What is the effective date?",
     "Who are the contracting parties?",
     "What is the contract term?"
-  ]
+  ],
+  "extractor": "contract"
 }
 ```
 
@@ -988,6 +1042,11 @@ Field rules:
   a new file is assigned here only if it would answer the same
   questions. Optional; older `docset.json` files written without this
   field read back as an empty list.
+- `extractor` — the name of the custom extractor (an `[extractors.<name>]`
+  table in the config) this DocSet's files are extracted with, or `null` for
+  dgml's own pipeline. A name only, never the class or its options: those stay
+  in the config. Optional; a `docset.json` written without it reads back as
+  `null`. See [custom-extractors.md](custom-extractors.md).
 
 ## `docsets/<id>/extraction-schema.rnc` (optional)
 
@@ -1139,7 +1198,7 @@ One record:
 {
   "at": "2026-05-15T17:42:00Z",
   "operation": "extract_values",     // classify | cluster | schema_generate | extract_values | transcribe | label | links | hybrid_merge | style_annotate | batch_unused | llm_call (no operation named); a library caller's LLMConfig may name its own
-  "model": "gemini/gemini-3-flash-preview",
+  "model": "gemini/gemini-3-flash-preview",  // null only on a failed extract_values row where no model ran (a custom extractor failed with no fallback)
   "cost_usd": 0.0123,                // null when litellm doesn't price the model
   "prompt_tokens": 12345,
   "completion_tokens": 234,
@@ -1268,6 +1327,10 @@ itself, so a workspace whose batch runs all finished has no `batches/`.
   by every resumed run (`docset generate`'s `schema.json` and
   `concept_roster.json`). Inputs recorded only by presence (a document's
   `_blocks.json`) have no file here; their flag is in `job.json` `inputs`.
+  `inputs/extractor/<docset_id>/<file_id>.json` is a custom extractor's
+  validated output for one file of an `extraction extract --batch` job, with
+  the extractor's name, so a resumed run reads it back instead of calling the
+  extractor again. A record is read back only for the extractor it names.
 
 ## `docsets/<id>/files/<file_id>/<stem>.dgml.xml` (optional)
 

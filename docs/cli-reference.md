@@ -60,6 +60,7 @@ or after a command group (`dgml docset --format text list`).
 | `--format`       | `json` (default) or `text`. |
 | `--verbose`      | Emit informational diagnostics (INFO-level log lines) to stderr: hybrid text-mode warnings (digital/OCR conflicts, OCR misses) and the per-page merge summary, per-page style-annotation failures, workspace-upgrade notices, and the `docset generate` pipeline's progress lines. Off by default, so stderr carries only error envelopes and warnings. `DGML_DEBUG=1` in the environment has the same effect (plus the full traceback on an uncaught error, which `--verbose` also shows). |
 | `--debug`        | Keep intermediate debug files in the workspace **and** record LLM cost/token telemetry to `<workspace>/usage.jsonl`. Off by default, so only final files (and the small functional cache the next run reloads) are kept. With `--debug` off: no `usage.jsonl` rows are written for **any** operation (classify, cluster, transcribe, label, links, schema/value extraction, hybrid merge); `docset generate` skips the debug-only `cache/` artifacts (raw LLM dumps, `*.concept.xml`/`*.semantic.xml`, prompt listings) and `coverage_report.json`; the in-place grounding pass skips the `<stem>.dgml.grounding_stats.json` sidecar; and a value extraction skips the per-file `extraction_stats.json`. The functional `cache/` files (`*_blocks.json`, `label_*_cNN_raw.json`, `concept_roster.json`) are **always** written — incremental generation reloads them. Pass `--debug` to retain the debug artifacts and log usage. (Coverage summaries still print on stderr under `--verbose` either way.) `--debug` does not change log output — log verbosity is `--verbose` / `DGML_DEBUG=1`. In the library these are separate switches, all off by default: `debug` keeps the generation artifacts, `write_stats` the stats files, and `record_usage` logs usage. |
+| `--time-limit DURATION` | Stop the command once this much time has passed — seconds (`780`) or a duration (`90s`, `13m`, `2h`; at most `30d`). One limit covers the whole command, however many model calls it makes: each call gets only the time left (its timeout is capped at it, the provider SDK's own retries are turned off, and a failed call is retried only when the time left covers the backoff), so no request is still running — and billing — when the limit passes. The command then fails with `TIME_LIMIT_EXCEEDED` instead of soft-failing the file it was on; whatever earlier files wrote stays written. Set it below an outer limit you run under (a container function's, a job scheduler's) so the command stops cleanly before being killed mid-request. Not bounded: work that makes no model call (OCR, page rendering, storage) and a `--batch` run's wait on the provider, which has `--batch-deadline`; a `--batch` job stopped by the limit is kept for `dgml batch resume`, like an interrupted one. Default: no limit. A bad value is `INVALID_ARGUMENT`. In the library: `with dgml_core.time_limit(seconds): …`. |
 
 ## Workspace commands
 
@@ -689,10 +690,10 @@ Errors:
 ## DocSet commands
 
 ```
-dgml docset create --name NAME [--id DOCSET_ID] [--description DESC] [--key-question Q ...]
+dgml docset create --name NAME [--id DOCSET_ID] [--description DESC] [--key-question Q ...] [--extractor NAME]
 dgml docset list
 dgml docset show <docset_id>
-dgml docset update <docset_id> [--name NAME] [--description DESC]
+dgml docset update <docset_id> [--name NAME] [--description DESC] [--extractor NAME | --clear-extractor]
 dgml docset delete <docset_id>
 dgml docset add-file <file_id> --docset <docset_id>   # auto-extracts when the
                                                      # DocSet has an extraction schema
@@ -707,6 +708,27 @@ the same grammar as `file add --id`: **3 to 40 characters using only lowercase l
 digits, hyphens and underscores, and starting with a letter or digit**. Omit it for a
 generated 12-character id. Fails with `CONFLICT` if a DocSet already holds the id (the
 existing DocSet is left untouched) and with `INVALID_ARGUMENT` if the id is malformed.
+
+`--extractor NAME` (on `create` and `update`) binds the DocSet to the
+[custom extractor](custom-extractors.md) defined as `[extractors.NAME]` in the
+config: its files are extracted with that extractor instead of dgml's own
+pipeline. `update --clear-extractor` removes the binding. NAME follows the
+DocSet id rule (3 to 40 lowercase letters, digits, hyphens and underscores,
+starting with a letter or digit), with no double underscore and no underscore
+at the end; another name is
+`INVALID_ARGUMENT`, with nothing written, and the message
+suggests a fixed name where one exists. The name is not checked against the
+config, since machines that share a docstore can configure different
+extractors: a name this workspace's config does not define is bound with a
+warning on stderr, and extracting from the DocSet fails with
+`EXTRACTOR_NOT_CONFIGURED` until it is defined.
+
+Every DocSet payload (`create`, `show`, `update`, each entry of `list`)
+carries `extractor`, the bound name or `null`:
+
+```json
+{"id": "o8vr8rs488vg", "name": "Contracts", "description": "", "key_questions": [], "extractor": "contract"}
+```
 
 `docset delete` removes the DocSet and its file-assignment markers, but
 **does not delete the underlying Files**. Files remain in
@@ -730,6 +752,16 @@ lands in `extraction.error`, the assignment stands, exit stays 0). No schema
 `usage` is `null` when nothing was spent (e.g. a config error).
 `cost_usd` and the token counts are `null` when the provider did not report
 them.
+
+`extraction.model` is what produced the values, or what ran before the
+failure: the values model, or for a DocSet bound to a
+[custom extractor](custom-extractors.md) the extractor's reported model (or
+its provider path) when its values were written. After an extractor failure it
+is the values model when the fallback ran, whether or not that succeeded, and
+`null` when no fallback ran (`fallback = false`), since no model ran at all.
+For a DocSet bound to an extractor the block also carries `extractor`, as
+`extraction extract` does: the name of the extractor whose values were
+written, `null` on a failure or after a fallback.
 
 ```json
 {
@@ -1356,7 +1388,7 @@ exactly as its standalone command would:
 | `--no-extract` | Skip steps 1 and 3. |
 | `--generation-config`, `--model`, `--label-model`, `--window-size`, `--temperature`, `--max-tokens`, `--transcription`, `--thinking`, `--no-coverage`, `--cache-dir`, `--max-parallel-calls`, `--schema-path`, `--extend-schema`, `--no-roster`, `--no-semlinks`, `--no-semlink-cache`, `--no-semlink-verify`, `--batch-label` / `--no-batch-label` | Passed to `docset generate` unchanged. |
 | `--schema-model M` | Passed to `extraction generate-schema`. |
-| `--values-model M`, `--values-effort E`, `--locations-effort E` | Passed to `extraction extract`. |
+| `--values-model M`, `--values-effort E`, `--locations-effort E`, `--no-extractor-fallback` | Passed to `extraction extract`. |
 | `--batch` / `--no-batch` | Every step through the provider's batch API, under **one** batch job. Defaults to `[generation] batch`. |
 | `--batch-poll-interval S` | Seconds between batch status polls (default 30). |
 | `--no-wait`, `--job ID` | Batch job mode for the whole run (see [Batch jobs](#batch-jobs---no-wait-and-dgml-batch)). |
@@ -1416,7 +1448,10 @@ the step and the flag, instead of argparse usage text (exit 2) from the
 generate step after the schema step has already paid. A bad `--values-effort`
 or `--locations-effort` is refused up front too (`GROUNDED_CONFIG_INVALID`), and
 so is a missing `grounded` config when the extract step will run
-(`GROUNDED_CONFIG_MISSING`), with or without `--batch`.
+(`GROUNDED_CONFIG_MISSING`), with or without `--batch`. So is
+`--no-extractor-fallback` when the DocSet is bound to no custom extractor and
+the extract step will run (`INVALID_ARGUMENT`), and a binding the config does
+not define (`EXTRACTOR_NOT_CONFIGURED`).
 
 ```json
 {"error": {"code": "INVALID_ARGUMENT",
@@ -1472,7 +1507,12 @@ Two formats are involved:
 The LLM is configurable like every other model-using command — via the
 `grounded` section of the workspace `config.toml` (`schema_model`,
 `values_model`, `values_reasoning_effort`, `locations_reasoning_effort`, API
-keys, `max_tool_iters`), with per-call overrides on the commands below.
+keys, `max_tool_iters`, `call_timeout_seconds`), with per-call overrides on the
+commands below (`call_timeout_seconds` is config-only; the global `--time-limit`
+bounds a whole command).
+`keep_unboxed_values` (under "Value provenance" below) has no per-call
+override either: it is set in the `[grounded]` table, or by a library caller
+with `Grounded(keep_unboxed_values=True)`.
 
 ### `dgml extraction generate-schema <docset_id> [--from-file ID ...] [--schema-model M] [--batch]`
 
@@ -1588,7 +1628,7 @@ fields, prompts for where to find one value. Returns
 Return the DocSet's extraction guidance as `{docset_id, guidance}`. Errors
 `GUIDANCE_NOT_FOUND` if none is set.
 
-### `dgml extraction extract <docset_id> <file_id>... [--all] [--values-model M] [--values-effort E] [--locations-effort E] [--batch]`
+### `dgml extraction extract <docset_id> <file_id>... [--all] [--values-model M] [--values-effort E] [--locations-effort E] [--no-extractor-fallback] [--batch]`
 
 Extract values from a file against the DocSet schema and write a `dg:extraction`
 element into the file's core `<stem>.dgml.xml`. Runs a three-phase pipeline
@@ -1604,6 +1644,30 @@ flag. Errors `SCHEMA_NOT_FOUND` if the DocSet has no schema, and
 `FILE_NOT_FOUND` if the file is not assigned to the DocSet — assign it first with
 `docset add-file` (the schema and the assignment can be set in either order; only
 this command needs both in place).
+
+When the DocSet is bound to a custom extractor (`docset update --extractor
+NAME`, defined as `[extractors.NAME]` in the config; see
+[custom-extractors.md](custom-extractors.md)), that class replaces the three
+phases and the payload gains an `extractor` key: the name of the extractor
+whose values were written, or `null` when the extractor failed and the file
+was extracted by the pipeline above instead (the default, `fallback = true`).
+The written `dg:extraction` element is the same either way: it does not name
+the extractor. `model` is
+likewise what produced the values: the extractor's reported model, or the
+values model after a fallback. The same rule gives the `model` of the
+`extraction_stats.json` file and of the `usage.jsonl` row, which a failed run
+also writes: the values model when the fallback ran, whatever its outcome,
+and `null` when the extractor failed and no fallback ran, since no model ran.
+`--no-extractor-fallback` fails such a file instead, with the
+extractor's error (`EXTRACTOR_FAILED` or `EXTRACTOR_OUTPUT_INVALID`); it is
+`INVALID_ARGUMENT` when the DocSet is bound to no extractor. A malformed
+`[extractors.<name>]` table (its name, `provider`, `fallback` or
+`max_concurrency`), used by this DocSet or not, is `EXTRACTOR_CONFIG_INVALID`,
+and a binding the config does not define is `EXTRACTOR_NOT_CONFIGURED`, both
+before any file is read. The DocSet's own extractor class is imported, and its
+options checked, when its files are extracted: a module that will not import
+or options it rejects fail those files with `EXTRACTOR_CONFIG_INVALID`, never
+falling back, and leave DocSets bound to other extractors (or none) alone.
 
 `--values-model` overrides `grounded.values_model` for this call. A model's
 credentials move with it, so the override takes none of
@@ -1640,6 +1704,16 @@ needs grounding.
 }
 ```
 
+For a DocSet bound to a custom extractor, the same payload (and each per-file
+entry below) also carries the extractor's name:
+
+```json
+  "extractor": "contract"
+```
+
+or `"extractor": null` for a file the extractor failed and dgml's own pipeline
+extracted, and on a failed per-file entry.
+
 > `generate` and `extract` compose in either order: extract-then-generate
 > builds the tree and carries the `dg:extraction` over; generate-then-extract
 > embeds the extraction alongside the existing tree. Both end at
@@ -1647,12 +1721,16 @@ needs grounding.
 
 #### Several files, and `--batch`
 
-`dgml extraction extract <docset_id> (<file_id>... | --all) [--values-model M] [--values-effort E] [--batch] [--batch-poll-interval SECONDS] [--no-wait] [--job JOB_ID] [--batch-deadline DURATION]`
+`dgml extraction extract <docset_id> (<file_id>... | --all) [--values-model M] [--values-effort E] [--no-extractor-fallback] [--batch] [--batch-poll-interval SECONDS] [--no-wait] [--job JOB_ID] [--batch-deadline DURATION]`
 
 With more than one file id, or `--all` (every file in the DocSet), the command
 extracts each file independently and returns one entry per file. A file that
 fails is reported in its entry (`status: failed` with an `{code, message}`
-error) and the others still run. The command exits `0` once the run completes
+error) and the others still run. The top-level `model` is the run's values
+model; each entry's `model` is what produced that file's values, or what ran
+before its failure, as the single-file `model` above (so with a custom
+extractor bound it is the extractor's model, the values model after a fallback, and
+`null` for a file whose extractor failed with no fallback). The command exits `0` once the run completes
 — unless **every** file failed, when it exits `2` with the same payload on
 stdout, so a script can detect a total failure from the exit code alone. A
 partial failure exits `0` (read `.summary.failed`), and so does `--all` on a
@@ -1682,10 +1760,10 @@ block.
   "model": "anthropic/claude-sonnet-4-6",
   "summary": {"total": 2, "ok": 1, "failed": 1},
   "results": [
-    {"file_id": "5kqt9r5fowno", "status": "ok", "mode": "extraction",
-     "tool_calls": 0, "field_count": 7,
+    {"file_id": "5kqt9r5fowno", "status": "ok", "model": "anthropic/claude-sonnet-4-6",
+     "mode": "extraction", "tool_calls": 0, "field_count": 7,
      "xml_key": "docsets/o8vr8rs488vg/files/5kqt9r5fowno/Invoice 2025.dgml.xml"},
-    {"file_id": "9mzn2c4q1abx", "status": "failed",
+    {"file_id": "9mzn2c4q1abx", "status": "failed", "model": "anthropic/claude-sonnet-4-6",
      "error": {"code": "FILE_NOT_FOUND", "message": "..."}}
   ],
   "batch": {"provider": "anthropic", "waves": 2, "batches": 2, "requests": 5,
@@ -1695,7 +1773,16 @@ block.
 }
 ```
 
-`batch` totals cover both phases of the run.
+`batch` totals cover both phases of the run. For a DocSet bound to a custom
+extractor, `--batch` calls its `extract_many` once with every file and
+batches only the phases of the files that fell back, so a run the extractor
+handled entirely reports zero `requests`. A resumed batch job extracts with the
+extractor the DocSet is bound to at the resume; outputs recorded under another
+extractor's name are not replayed.
+With `fallback = false` or
+`--no-extractor-fallback` the values model never runs, so it is not checked
+for a batch backend (no `BATCH_UNAVAILABLE`) or a key, and `batch` is all zeros
+with `"provider": null`.
 
 ### `dgml extraction get-values <docset_id> <file_id> [--as values|xml]`
 
@@ -1779,6 +1866,24 @@ Inputs that named a dropped value are dropped too, and array indices after it
 are renumbered; a value left with nothing it used is dropped in turn. Each
 dropped value is listed as `"path=text"` in `matching.dropped_unboxed`
 (unsupported ones marked `(unsupported)`).
+
+With `grounded.keep_unboxed_values = true`, a printed value left with no box is
+written anyway, without `dg:origin`, and listed as `"path=text"` in
+`matching.kept_unboxed` (counted in `matching.kept_unboxed_values`). It is
+written as plain printed text: a value printed in part loses its `inputs` and
+`evidence` (counted in `matching.dropped_inputs`), since with `dg:inputs` and
+no `dg:origin` it would read as an inferred judgment, and its normalized value
+too (what completed it may have supplied part of it, such as a year the page
+didn't print), so `dg:value` is normalized from the printed text alone. A value
+whose box the text-layer check rejected (counted in `matching.rejected_boxes`)
+is still dropped: the page's own words contradicted it. On a scanned page, where
+grounding can miss most boxes, that keeps the values phase 1 read; nothing in
+the XML ties them to the page. A kept value names a page and no box, and that
+page may be one the file does not have (phase 3 skips it, counted in
+`phases.phase3.pages_out_of_range`, and the value stays unboxed), so a kept
+value is not evidence it was found on the page. The setting does not reach a
+custom extractor's values: one arrives with no box only when the text-layer
+check rejected its box, and that value is dropped either way.
 
 A value printed in part keeps its boxes **and** names its inputs, so one
 element holds the whole fact:
@@ -1968,7 +2073,9 @@ values calculated from `evidence` text are not recomputed). It also counts
 written), and
 `repaired_inputs` (inputs re-pointed to where their cited text matched), and
 `dropped_unboxed_values` (printed values no box was found for, which are not
-written; `dropped_unboxed` lists each as `"path=text"`), `snapped_boxes` and `rejected_boxes` (boxes whose words on the text
+written; `dropped_unboxed` lists each as `"path=text"`), `kept_unboxed_values`
+and `kept_unboxed` (the same, written anyway under
+`grounded.keep_unboxed_values`), `snapped_boxes` and `rejected_boxes` (boxes whose words on the text
 layer didn't read as their value: moved to the exact match on their line, or
 stripped). The first four replace 0.7's
 `computed_fields` and `dropped_refs`. The top-level
@@ -3470,6 +3577,10 @@ envelope). **Hard** = emitted as the stderr `error` envelope with exit `1`;
 | `GROUNDED_CONFIG_INVALID` | hard | The `grounded` config section has a missing/invalid field. |
 | `SCHEMA_GENERATION_FAILED` | hard | The schema-generation LLM call failed or returned a non-object. |
 | `VALUES_EXTRACTION_FAILED` | hard | The value-extraction pipeline failed. |
+| `EXTRACTOR_NOT_CONFIGURED` | hard / soft | The DocSet is bound to a custom extractor name that no `[extractors.<name>]` table in the config defines. Raised before the file is read; never falls back. Soft (in `extraction.error`) on the auto-extract paths. |
+| `EXTRACTOR_CONFIG_INVALID` | hard | An `[extractors.<name>]` table is malformed or has a bad name, or names a class that cannot be resolved, is not a `ValueExtractor`, or rejects its options. A malformed table is reported for every table, used or not, before any file is read; a class or option problem is reported when a DocSet bound to that extractor is extracted, for its files only. Never falls back. |
+| `EXTRACTOR_FAILED` | hard / soft | The custom extractor raised and its `fallback` is off (or `--no-extractor-fallback` was passed); with fallback on, the file is extracted by dgml's own pipeline and the payload's `extractor` is `null`. Soft in `extraction.error` on auto-extraction. |
+| `EXTRACTOR_OUTPUT_INVALID` | hard / soft | The custom extractor returned a tree that fails validation (the message lists the problems with their paths); same fallback rule as `EXTRACTOR_FAILED`. |
 | `CHAIN_CONFIG` | hard | A chain config is missing/invalid, or `dgml chain add/remove` hit a bad/built-in chain. |
 | `CHAIN_RPC` | hard | A JSON-RPC call to the chain failed (network, bad RPC URL, node error). |
 | `CHAIN_TX_REVERTED` | hard | A broadcast `stake`/`registry create` transaction reverted on-chain. |
@@ -3482,6 +3593,7 @@ envelope). **Hard** = emitted as the stderr `error` envelope with exit `1`;
 | `PDF_CONFIG_INVALID` | hard | The `pdf` config section is malformed (unknown provider or stray key). |
 | `PDF_SLICE_FAILED` | soft | A PDF page-slice operation failed during generation (bad page range, or a backend error). |
 | `TEXT_EXTRACTION_FAILED` | soft | pdfminer.six extracted no digital text; recorded (`text_extraction_error`). |
+| `TIME_LIMIT_EXCEEDED` | hard | The command's `--time-limit` (the library's `dgml_core.time_limit`) ran out: no time was left for the next model call, or to retry one that failed. Nothing is left running; files finished before it keep what they wrote, and a `--batch` job is kept for `dgml batch resume`. Raised as `dgml_core.TimeLimitExceeded`, a `BaseException` (like `BatchPending`), so per-file `except Exception` handlers do not swallow it. |
 | `CORRUPT_METADATA` | hard / soft | A `file.json`/`docset.json` is not valid JSON (also reported by `dgml check`). |
 | `STORAGE_CONFIG_INVALID` | hard | A `[storage]` / `[storage.<name>]` table is malformed, or `--storage NAME` names a service that isn't configured. (A workspace with **no** config reports `WORKSPACE_NOT_INITIALIZED` instead — having a config is what being a workspace means.) |
 | `STORAGE_PROVIDER_UNRESOLVABLE` | hard | A storage `provider` dotted path (`module:Class`) can't be imported/resolved. |

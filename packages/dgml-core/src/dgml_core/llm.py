@@ -77,11 +77,18 @@ from litellm.exceptions import (
     Timeout,
 )
 
-from .errors import EmptyModelResponse, ModelNotSupported, now_iso, short_error_message
+from .errors import (
+    EmptyModelResponse,
+    ModelNotSupported,
+    TimeLimitExceeded,
+    now_iso,
+    short_error_message,
+)
 from .generation.config import ThinkingMode
 from .prompts import PromptKey
 from .prompts import get as prompt
 from .storage import Workspace
+from .time_limits import active_limit_s, check_time_limit, time_remaining
 from .usage import (
     PricingTier,
     UsageEvent,
@@ -1683,7 +1690,15 @@ def _completion_attempts(kwargs: dict[str, Any], *, max_retries: int = 3) -> Any
     """The retry loop behind :func:`_completion_with_retry`, without the
     recorder seam (a batch job's own synchronous fallback calls this directly,
     having already accounted for the request). The one place a streamed
-    request's total deadline is enforced."""
+    request's total deadline is enforced.
+
+    Under a :func:`~dgml_core.time_limits.time_limit`, each attempt is sent only
+    with time left and its ``timeout`` capped at that time (for a streamed
+    request, the read timeout between chunks), and a failure is retried only
+    when the time left covers the backoff; otherwise
+    :class:`~dgml_core.errors.TimeLimitExceeded` is raised (chained to the
+    failure, if any). The cap is applied to a copy, so the caller's *kwargs*,
+    and so a batch job's request key, are unchanged."""
     import litellm
 
     kwargs = dict(kwargs)
@@ -1702,9 +1717,10 @@ def _completion_attempts(kwargs: dict[str, Any], *, max_retries: int = 3) -> Any
         retry_attempt = False
         while True:
             started = time.monotonic()
+            left = check_time_limit()
             try:
                 with _quiet_stdout():
-                    response = litellm.completion(**kwargs)
+                    response = litellm.completion(**_within_time_limit(kwargs, left))
                     if kwargs.get("stream") and _is_stream(response):
                         response = _consume_stream(
                             response,
@@ -1734,6 +1750,13 @@ def _completion_attempts(kwargs: dict[str, Any], *, max_retries: int = 3) -> Any
                         kwargs.get("model"),
                     )
                     continue
+                if transient:
+                    # A transient failure once the time limit has run out is
+                    # the limit's doing: TimeLimitExceeded, so the run stops
+                    # rather than soft-failing.
+                    _raise_if_no_time_to_retry(
+                        retry_exc, 0.0 if attempt == max_retries - 1 else delay
+                    )
                 retrying = transient and attempt < max_retries - 1
                 if retrying and deadline is not None and deadline.spent(after_s=delay):
                     # The retry would start at or past the call's deadline, so
@@ -1800,6 +1823,7 @@ def _completion_attempts(kwargs: dict[str, Any], *, max_retries: int = 3) -> Any
                 f"model returned no choices after {max_retries} attempts "
                 f"(model={kwargs.get('model')!r})"
             )
+        _raise_if_no_time_to_retry(None, delay)
         if deadline is not None and deadline.spent(after_s=delay):
             logger.warning(
                 "model returned no choices (model %r) on attempt %d with no time left "
@@ -1820,6 +1844,31 @@ def _completion_attempts(kwargs: dict[str, Any], *, max_retries: int = 3) -> Any
         time.sleep(delay)
         delay *= 2
     raise last_exc  # type: ignore[misc]
+
+
+def _within_time_limit(kwargs: dict[str, Any], left: float | None) -> dict[str, Any]:
+    """*kwargs* for one attempt with *left* seconds of the time limit remaining
+    (``None``: no limit, *kwargs* unchanged). The ``timeout`` is capped at
+    *left*, and ``max_retries=0`` keeps the provider SDK from retrying inside
+    the attempt — OpenAI's client otherwise retries a timed-out request twice,
+    each with the full ``timeout``, unseen by this loop and its time check."""
+    if left is None:
+        return kwargs
+    timeout = kwargs.get("timeout")
+    capped = left if timeout is None else min(float(timeout), left)
+    return {**kwargs, "timeout": capped, "max_retries": 0}
+
+
+def _raise_if_no_time_to_retry(exc: BaseException | None, delay: float) -> None:
+    """Raise :class:`~dgml_core.errors.TimeLimitExceeded`, chained to *exc*,
+    when a time limit is active and what is left of it does not cover a retry
+    after *delay* seconds of backoff — the limit cut the attempt short, or the
+    retry would start too late to do anything but time out."""
+    left = time_remaining()
+    if left is not None and left <= delay:
+        limit_s = active_limit_s()
+        assert limit_s is not None  # a limit is active: time_remaining() said so
+        raise TimeLimitExceeded(limit_s) from exc
 
 
 def _usage_enabled(config: LLMConfig) -> bool:
@@ -1855,7 +1904,7 @@ def _record_call(config: LLMConfig) -> Iterator[dict[str, Any]]:
     outcome = UsageOutcome.OK
     try:
         yield totals
-    except Exception as exc:
+    except (Exception, TimeLimitExceeded) as exc:
         error_msg = f"{type(exc).__name__}: {exc}"
         outcome = UsageOutcome.ERROR
         raise

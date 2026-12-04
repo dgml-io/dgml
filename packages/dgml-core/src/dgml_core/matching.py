@@ -486,6 +486,13 @@ def _digits_differ(matcher: difflib.SequenceMatcher[str], a: str, b: str) -> boo
     return digits(a) != digits(b)
 
 
+#: Set on a location whose box :func:`verify_boxes` rejected (the box went,
+#: the page stayed): the text layer contradicted the value.
+#: :func:`~dgml_core.extraction_xml.drop_unboxed_values` drops such a value
+#: even with ``keep_unboxed``, and clears the marker from every location.
+REJECTED_KEY = "rejected"
+
+
 class BoxCheck(NamedTuple):
     """What :func:`verify_boxes` did to boxes whose words disagreed with their
     value: moved to the matching span on the same line, or stripped."""
@@ -555,9 +562,12 @@ def verify_boxes(workspace: Workspace, file_id: str, values: Any) -> BoxCheck:
     :func:`_box_agrees`). A box that fails is moved to the nearest span on
     its own line(s) whose words match the value exactly (counted as snapped),
     or, when there is none or two tie, keeps only its page number (counted as
-    rejected) — so a value left with no box at all is then dropped like any
-    value grounding couldn't box. A box with no words under it, a value with no letters or
-    digits ("$"), or a page with no text layer can't be checked and is kept.
+    rejected, and marked ``REJECTED_KEY``) — so a value left with no box at all
+    is then dropped like any value grounding couldn't box, even with
+    ``keep_unboxed_values``: the page's own text contradicted it, which is not
+    the scanned-page case that setting is for. A box with no words under it,
+    a value with no letters or digits ("$"), or a page with no text layer
+    can't be checked and is kept.
     """
     cache: dict[int, list[_Word]] = {}
 
@@ -649,7 +659,7 @@ def verify_boxes(workspace: Workspace, file_id: str, values: Any) -> BoxCheck:
                 snapped_locs.extend(moved)
                 snapped += 1
             else:
-                checked.append({"page_number": page})
+                checked.append({"page_number": page, REJECTED_KEY: True})
                 rejected += 1
         if snapped_locs:
             # A snap locates the whole value, so the value's other boxes it

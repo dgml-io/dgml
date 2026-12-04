@@ -550,6 +550,16 @@ extract). `--debug` also writes a value extraction's per-file
 add-file`, auto-classifying `file add`, `cluster`, and `extraction extract`.
 Coverage summaries still print on stderr under `--verbose` regardless.
 
+**`--time-limit` bounds a whole command.** When the command runs under an outer
+limit (a container function, a CI step, your own tool timeout), pass a global
+`--time-limit` a little below it — `uv run dgml --time-limit 13m extraction
+extract "$ds" --all` under a 15-minute limit. Every model call then gets only
+the time left, and once it runs out the command stops with
+`TIME_LIMIT_EXCEEDED` (exit 1) rather than being killed mid-request with the
+provider still billing. Files finished before it keep what they wrote
+(`cluster --skip-existing` picks up from there), and a `--batch` job stopped
+this way resumes with `dgml batch resume`.
+
 **Parallelism.** `--max-parallel-calls` transcribes that many documents
 concurrently (windows *within* a document stay serial, since each window
 sees the previous window's tail). The calls are network-bound, so threads
@@ -833,6 +843,19 @@ uv run dgml extraction get-guidance "$ds" | jq -r .guidance
 uv run dgml docset add-file "$fid" --docset "$ds" | jq '.extraction | {error, cost: .usage.cost_usd}'
 uv run dgml extraction extract "$ds" "$fid" | jq '{mode, tool_calls, field_count, xml_key}'
 
+#    A docset bound to a custom extractor (a class defined as
+#    [extractors.<name>] in config.toml, see docs/custom-extractors.md) is
+#    extracted with that class instead of dgml's own pipeline. Bind it by name
+#    (the docset id grammar, with no double underscore and no underscore at
+#    the end), and unbind with --clear-extractor:
+uv run dgml docset update "$ds" --extractor contract | jq .extractor
+#    The extract payload then has `extractor`: the name of the extractor whose
+#    values were written, or null when it failed and the file went through
+#    dgml's own pipeline (the default). Pass --no-extractor-fallback to fail
+#    such a file instead. EXTRACTOR_NOT_CONFIGURED means the docset names an
+#    extractor this workspace's config does not define: add the table or
+#    unbind the docset; do not retry.
+
 #    Many files at once: name several ids or pass --all. Each file gets its own
 #    `results` entry and a failed file never aborts the others — check
 #    `.summary.failed` and each entry's `status`/`error`. Exit is 0 even on a
@@ -875,7 +898,11 @@ the commencement date, keeps its boxes **and** names its `inputs`. A box whose
 words on the page's text layer don't read as its value moves to the nearest exact
 match on its line (`matching.snapped_boxes`) or is stripped
 (`matching.rejected_boxes`), and a printed value left with no box is dropped
-rather than written without `dg:origin` (`matching.dropped_unboxed_values`). Printed
+rather than written without `dg:origin` (`matching.dropped_unboxed_values`),
+a custom extractor's included. With `grounded.keep_unboxed_values = true` it is
+written instead as plain printed text, without `dg:origin`, `inputs` or
+`evidence`, and listed in `matching.kept_unboxed`; the page it names may be one
+the file does not have, so a kept value is no evidence it is on the page. Printed
 text a value used that no schema field extracts comes back as `evidence`
 (`[{text, locations}]`) and is written as an anonymous `dg:chunk` next to the
 field. When writing a derivation `## Prompt:`, prefer making every input it
