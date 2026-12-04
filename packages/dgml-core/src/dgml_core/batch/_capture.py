@@ -294,6 +294,12 @@ def capture_sync_request(
     # A streamed request's total deadline is ours, not a litellm parameter;
     # litellm would copy it into the body a batch then sends.
     pop_stream_deadline(params)
+    # A batch line is answered whole, never streamed. Left in, ``stream``
+    # sends a Gemini request to ``:streamGenerateContent`` (so the capture
+    # fails and the request falls back to a full-price synchronous call), and
+    # puts ``stream``/``stream_options`` into an OpenAI batch body.
+    params.pop("stream", None)
+    params.pop("stream_options", None)
     params["api_key"] = params.get("api_key") or api_key or "dry-run"
     params["num_retries"] = 0
     sink: list[CapturedRequest] = []

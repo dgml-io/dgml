@@ -936,10 +936,12 @@ def test_configured_values_effort_reaches_value_extraction_only(workspace: Works
     assert phase3.kwargs["reasoning_effort"] == "high"
     assert phase1.kwargs["stream"] is True
     assert phase3.kwargs["stream"] is True
-    # Both opt in: the request's timeout is the read timeout between chunks,
-    # and the 30-minute total deadline was popped before litellm saw it.
+    # Both opt in: the request's timeout is the read timeout between chunks
+    # (by default the call timeout itself, so a model that reasons silently is
+    # not cut off), and the 30-minute total deadline was popped before litellm
+    # saw it.
     for call in (phase1, phase3):
-        assert call.kwargs["timeout"] == 600.0
+        assert call.kwargs["timeout"] == 1800
         assert llm.STREAM_DEADLINE_KWARG not in call.kwargs
 
 

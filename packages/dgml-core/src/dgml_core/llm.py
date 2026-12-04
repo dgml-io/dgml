@@ -436,9 +436,13 @@ class LLMConfig:
     whole call, every retry and its backoff included; it travels with the
     request under :data:`STREAM_DEADLINE_KWARG`. The deadline is checked
     between chunks and before each retry, so a call can overrun it by at most
-    one ``stream_read_timeout`` while a read is blocked. The read timeout's
-    default allows ten silent minutes for a model's initial reasoning phase; a
-    longer silent phase needs a larger one. ``extra["timeout"]``, when set, is
+    one ``stream_read_timeout`` while a read is blocked. ``stream_read_timeout``
+    of ``None`` (the default) is ``timeout`` itself: a reasoning model that
+    sends nothing until it has finished thinking (OpenAI's chat completions,
+    Gemini without thought streaming) can be silent for as long as an
+    unstreamed request could run, and a shorter gap would fail calls that
+    succeed unstreamed. Set it lower only for a model known to stream its
+    reasoning or send keep-alives. ``extra["timeout"]``, when set, is
     the request's timeout in both modes (``extra`` has always had the last
     word on the request).
     """
@@ -455,7 +459,7 @@ class LLMConfig:
     max_completion_tokens: int | None = None
     timeout: float | None = None
     stream: bool = False
-    stream_read_timeout: float | None = 600.0
+    stream_read_timeout: float | None = None
     reasoning_effort: str | None = None
     # Anthropic extended thinking. ``None`` means "don't send the field" and
     # therefore leaves the model's own default in force — which for Claude
@@ -831,10 +835,13 @@ def _build_completion_kwargs(
     under :data:`STREAM_DEADLINE_KWARG`, and its ``timeout`` is the read
     timeout between chunks; ``extra["timeout"]`` wins over either timeout.
 
-    Streaming requests automatically ask for usage only on OpenAI's native
-    endpoint. Azure and custom ``api_base`` endpoints must opt in through
+    Streaming requests automatically ask for usage on OpenAI's native endpoint
+    and on Azure OpenAI (both report it in the final chunk when asked; a
+    deployment that rejects the option is retried without it). A custom
+    ``api_base`` / ``base_url`` endpoint must opt in through
     ``extra["stream_options"]`` because some compatible endpoints accept but
-    ignore that option, which lets LiteLLM substitute estimated usage.
+    ignore that option, which lets LiteLLM substitute estimated usage; one that
+    reports none is logged once (see :func:`_consume_stream`).
     """
     _require_supported_model(config.model, config.api_base)
     kwargs: dict[str, Any] = {
@@ -916,17 +923,19 @@ def _build_completion_kwargs(
     # it set none.
     if stream:
         kwargs["stream"] = True
-        if not explicit_timeout and config.stream_read_timeout is not None:
-            kwargs["timeout"] = config.stream_read_timeout
+        read_timeout = (
+            config.stream_read_timeout if config.stream_read_timeout is not None else config.timeout
+        )
+        if not explicit_timeout and read_timeout is not None:
+            kwargs["timeout"] = read_timeout
         if config.timeout is not None:
             kwargs[STREAM_DEADLINE_KWARG] = config.timeout
         effective_model = str(kwargs.get("model") or "")
+        custom_endpoint = bool(kwargs.get("api_base") or kwargs.get("base_url"))
         if (
             not explicit_stream_options
-            and is_openai_model(effective_model)
-            and not (
-                effective_model.lower().startswith("azure/") or kwargs.get("api_base") is not None
-            )
+            and (is_openai_model(effective_model) or effective_model.lower().startswith("azure/"))
+            and not custom_endpoint
         ):
             kwargs["stream_options"] = {"include_usage": True}
         elif not explicit_stream_options:
@@ -1097,6 +1106,17 @@ class _StreamConsumptionError(Exception):
         self.elapsed_s = elapsed_s
 
 
+class StreamTruncated(ConnectionError):
+    """A stream ended without the provider ever sending a finish reason: the
+    connection closed cleanly partway through the response. Transient (a
+    :class:`ConnectionError`), so the call is retried like a dropped one.
+
+    LiteLLM's stream wrapper fills in ``finish_reason="stop"`` (or
+    ``"tool_calls"``) on its last chunk whenever the provider stream ends, so
+    the rebuilt response alone cannot tell a finished stream from a cut one;
+    the wrapper's record of what the provider actually sent can."""
+
+
 class StreamDeadlineExceeded(TimeoutError):
     """A streamed call's total deadline expired: between received chunks, or
     with no time left for another attempt. Never retried."""
@@ -1130,6 +1150,56 @@ def _is_stream(response: Any) -> bool:
     if isinstance(response, litellm.ModelResponse):
         return False
     return hasattr(response, "__iter__") and not isinstance(response, dict | str | bytes)
+
+
+#: Models already warned about reporting no usage on a streamed response: one
+#: warning per model per process, not one per call.
+_WARNED_NO_STREAM_USAGE: set[str] = set()
+
+
+def _chunk_is_final(chunk: Any) -> bool:
+    """True when *chunk* carries a finish reason or usage: the end of a stream
+    the provider has already generated (and billed), never cut off for a
+    deadline that passed while it arrived."""
+    usage = chunk.get("usage") if isinstance(chunk, dict) else getattr(chunk, "usage", None)
+    if _positive_usage(usage) is not None:
+        return True
+    choices = chunk.get("choices", []) if isinstance(chunk, dict) else getattr(chunk, "choices", [])
+    return any(_choice_finish_reason(choice) for choice in choices or [])
+
+
+def _provider_finished(stream: Any) -> bool:
+    """Whether the provider itself reported the end of *stream*.
+
+    Read from LiteLLM's ``CustomStreamWrapper.received_finish_reason``, not
+    from the chunks, whose final finish reason the wrapper fabricates when the
+    provider stream simply ends. Checked only for the providers whose stream
+    parsing LiteLLM tracks it for (:data:`_FINISH_TRACKED_PROVIDERS`, verified
+    against each provider's wire format); any other stream, and an iterator
+    that is not a LiteLLM wrapper (a test double, a proxy), is trusted as
+    before. Gemini is not among them: LiteLLM reports the same state for a
+    finished and a cut Gemini stream, so a cut one is not detected."""
+    provider = getattr(stream, "custom_llm_provider", None)
+    if provider not in _FINISH_TRACKED_PROVIDERS or not hasattr(stream, "received_finish_reason"):
+        return True
+    return bool(stream.received_finish_reason)
+
+
+#: LiteLLM providers whose stream wrapper sets ``received_finish_reason`` only
+#: from the provider's own finish event (OpenAI's ``finish_reason``,
+#: Anthropic's ``message_delta.stop_reason``).
+_FINISH_TRACKED_PROVIDERS = frozenset({"openai", "azure", "anthropic"})
+
+
+def _close_provider_stream(stream: Any) -> None:
+    """Close the provider iterator under a LiteLLM wrapper, if it has one."""
+    provider_stream = getattr(stream, "completion_stream", None)
+    close = getattr(provider_stream, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception:
+            pass
 
 
 def _positive_usage(value: Any) -> Any | None:
@@ -1223,7 +1293,11 @@ def _normalize_tool_call_indices(chunks: list[Any]) -> None:
                     current = (current[0], current[1], name)
                     open_calls[key] = current
                 elif current is not None and name and not call_id:
-                    combined_name = f"{current[2] or ''}{name}"
+                    # A name fragment extends the name so far; a provider that
+                    # repeats the whole name in every delta (or sends the name
+                    # so far, growing) must not have it appended to itself.
+                    so_far = current[2] or ""
+                    combined_name = name if name.startswith(so_far) else f"{so_far}{name}"
                     current = (current[0], current[1], combined_name)
                     open_calls[key] = current
                     if isinstance(function, dict):
@@ -1254,7 +1328,12 @@ def _consume_stream(
     returned complete, even when its end arrives just past the deadline (its
     tokens are billed, and its usage is recorded). *started* is this attempt's
     start, for the abort log. Events LiteLLM skips internally, such as
-    provider ping events, cannot be checked here. If iteration aborts, no
+    provider ping events, cannot be checked here. A chunk that carries a finish
+    reason or usage is never aborted for the deadline. A stream the provider
+    never finished (it ended with no finish reason of its own) raises
+    :class:`StreamTruncated`, which is retried. Under a
+    :func:`~dgml_core.time_limits.time_limit`, the limit is checked as each
+    chunk arrives too. If iteration aborts, no
     usage is recorded for that attempt. The wrapper itself is not closed
     because it has only async close; its synchronous provider iterator is
     closed directly when available.
@@ -1265,16 +1344,26 @@ def _consume_stream(
     try:
         for chunk in stream:
             chunks.append(chunk)
+            if _chunk_is_final(chunk):
+                continue
             if deadline is not None and deadline.spent():
                 raise deadline.exceeded(f"after {len(chunks)} chunks")
+            left = time_remaining()
+            if left is not None and left <= 0:
+                # The operation's time limit passed mid-stream: stop paying for
+                # tokens nobody will wait for. A BaseException, raised outside
+                # the ``except Exception`` below, so the provider stream is
+                # closed here first.
+                _close_provider_stream(stream)
+                limit_s = active_limit_s()
+                assert limit_s is not None
+                raise TimeLimitExceeded(limit_s)
+        if chunks and not _provider_finished(stream):
+            raise StreamTruncated(
+                f"stream ended after {len(chunks)} chunks without a finish reason from the provider"
+            )
     except Exception as exc:
-        provider_stream = getattr(stream, "completion_stream", None)
-        close = getattr(provider_stream, "close", None)
-        if callable(close):
-            try:
-                close()
-            except Exception:
-                pass
+        _close_provider_stream(stream)
         stream = None
         raise _StreamConsumptionError(exc, len(chunks), time.monotonic() - started) from exc
     if not chunks:
@@ -1352,9 +1441,14 @@ def _consume_stream(
 
     cost: float | None = None
     if usage is None:
-        logger.debug(
-            "streamed response for model %r has no positive usage; cost unavailable", model
-        )
+        if model not in _WARNED_NO_STREAM_USAGE:
+            _WARNED_NO_STREAM_USAGE.add(model)
+            logger.warning(
+                "streamed responses from model %r report no usage, so their tokens and cost "
+                "are not recorded; if the endpoint supports it, set "
+                'extra["stream_options"] = {"include_usage": True}',
+                model,
+            )
     else:
         try:
             cost = _as_cost(litellm.completion_cost(completion_response=rebuilt, model=model))
@@ -1694,11 +1788,12 @@ def _completion_attempts(kwargs: dict[str, Any], *, max_retries: int = 3) -> Any
 
     Under a :func:`~dgml_core.time_limits.time_limit`, each attempt is sent only
     with time left and its ``timeout`` capped at that time (for a streamed
-    request, the read timeout between chunks), and a failure is retried only
-    when the time left covers the backoff; otherwise
-    :class:`~dgml_core.errors.TimeLimitExceeded` is raised (chained to the
-    failure, if any). The cap is applied to a copy, so the caller's *kwargs*,
-    and so a batch job's request key, are unchanged."""
+    request, the read timeout between chunks; the limit is also checked as
+    each chunk arrives), and a failure is retried only when the time left
+    covers the backoff; otherwise :class:`~dgml_core.errors.TimeLimitExceeded`
+    is raised (chained to the failure, if any). The cap is applied to a copy,
+    so the caller's *kwargs*, and so a batch job's request key, are
+    unchanged."""
     import litellm
 
     kwargs = dict(kwargs)
@@ -1715,6 +1810,10 @@ def _completion_attempts(kwargs: dict[str, Any], *, max_retries: int = 3) -> Any
     for attempt in range(max_retries):
         retried_without_stream_options = False
         retry_attempt = False
+        # A stream's error, re-raised after its ``except`` block so the
+        # provider error keeps its own cause chain (raised inside the block,
+        # its ``__context__`` would become the internal wrapper).
+        final_stream_exc: Exception | None = None
         while True:
             started = time.monotonic()
             left = check_time_limit()
@@ -1785,7 +1884,8 @@ def _completion_attempts(kwargs: dict[str, Any], *, max_retries: int = 3) -> Any
                     _log_stream_abort(kwargs, attempt, stream_error, retrying=retrying)
                 if not retrying:
                     if stream_error is not None:
-                        raise retry_exc from None
+                        final_stream_exc = retry_exc
+                        break
                     raise
                 last_exc = retry_exc.with_traceback(None)
                 stream_error = None
@@ -1809,6 +1909,8 @@ def _completion_attempts(kwargs: dict[str, Any], *, max_retries: int = 3) -> Any
                 delay *= 2
                 retry_attempt = True
                 break
+        if final_stream_exc is not None:
+            raise final_stream_exc
         if retry_attempt:
             continue
         # A successful call can still carry an empty choices list (transient

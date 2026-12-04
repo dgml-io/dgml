@@ -284,9 +284,10 @@ _PHASE3_GRID_REASONING_EFFORT = "medium"
 #
 # On the two calls that stream (phase 1 and phase 3, see
 # :func:`_phase1_llm_config`) the same timeout is the call's total deadline
-# instead, every retry included, and the request's own timeout is
-# ``LLMConfig.stream_read_timeout`` between chunks. Schema generation does not
-# stream: this stays its request timeout.
+# instead, every retry included, and also the longest silent gap allowed
+# between chunks (a reasoning model can think for many minutes before its
+# first chunk). Schema generation does not stream: this stays its request
+# timeout.
 _DEFAULT_TIMEOUT_SECONDS = 1800
 
 # Default number of files the schema-generation step samples from a

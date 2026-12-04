@@ -763,8 +763,9 @@ def test_stream_call_accepts_a_complete_response(monkeypatch: pytest.MonkeyPatch
     ("model", "api_base", "stream", "expected_options"),
     [
         ("gpt-4o", None, True, {"include_usage": True}),
-        ("azure/gpt-4o", None, True, None),
+        ("azure/gpt-4o", None, True, {"include_usage": True}),
         ("openai/x", "https://example.test/v1", True, None),
+        ("azure/gpt-4o", "https://example.test/v1", True, None),
         ("anthropic/claude-haiku-4-5", None, True, None),
         ("gemini/gemini-2.5-pro", None, True, None),
         ("gpt-4o", None, False, None),
@@ -794,8 +795,15 @@ def test_build_completion_kwargs_stream_fields(
         # Streaming is opt-in: a long timeout alone sends one unstreamed request.
         (llm.LLMConfig(model="gpt-4o", timeout=1800), False, 1800, None),
         (llm.LLMConfig(model="gpt-4o", timeout=60), False, 60, None),
-        (llm.LLMConfig(model="gpt-4o", stream=True), True, 600.0, None),
-        (llm.LLMConfig(model="gpt-4o", timeout=1800, stream=True), True, 600.0, 1800),
+        # A stream's read timeout defaults to the call's timeout: a reasoning
+        # model may send nothing for as long as an unstreamed request runs.
+        (llm.LLMConfig(model="gpt-4o", timeout=1800, stream=True), True, 1800, 1800),
+        (
+            llm.LLMConfig(model="gpt-4o", timeout=1800, stream=True, stream_read_timeout=300),
+            True,
+            300,
+            1800,
+        ),
         (llm.LLMConfig(model="gpt-4o", timeout=1800, stream=False), False, 1800, None),
     ],
 )
@@ -810,6 +818,30 @@ def test_build_completion_kwargs_stream_default_and_timeout(
     assert kwargs.get("stream") is (True if expected_stream else None)
     assert kwargs["timeout"] == expected_timeout
     assert kwargs.get(llm.STREAM_DEADLINE_KWARG) == expected_deadline
+
+
+def test_stream_with_no_timeout_sends_none() -> None:
+    kwargs = llm._build_completion_kwargs(
+        llm.LLMConfig(model="gpt-4o", stream=True), messages=[{"role": "user", "content": "hi"}]
+    )
+
+    assert "timeout" not in kwargs
+    assert llm.STREAM_DEADLINE_KWARG not in kwargs
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [{"base_url": "http://vllm.test/v1"}, {"api_base": "http://vllm.test/v1"}],
+)
+def test_stream_options_not_sent_to_a_compatible_endpoint_set_in_extra(
+    extra: dict[str, Any],
+) -> None:
+    kwargs = llm._build_completion_kwargs(
+        llm.LLMConfig(model="gpt-4o", stream=True, extra=extra),
+        messages=[{"role": "user", "content": "hi"}],
+    )
+
+    assert "stream_options" not in kwargs
 
 
 def test_llm_config_does_not_stream_by_default() -> None:
@@ -1196,6 +1228,9 @@ def test_consume_real_litellm_mock_stream_has_no_fabricated_usage(
         mock_response="hello there",
         stream=True,
     )
+    # litellm's mock stream carries no provider finish event; a real
+    # Anthropic stream's message_delta sets this (see the truncation tests).
+    stream.received_finish_reason = "stop"
 
     rebuilt = llm._consume_stream(stream, model="anthropic/claude-sonnet-4-5")
 
@@ -1769,7 +1804,7 @@ def test_the_deadline_travels_with_the_request_and_never_reaches_litellm(
     llm._completion_with_retry(request)
 
     assert llm.STREAM_DEADLINE_KWARG not in seen[0]
-    assert seen[0]["timeout"] == 600.0
+    assert seen[0]["timeout"] == 1800
     assert request[llm.STREAM_DEADLINE_KWARG] == 1800  # the caller's request is untouched
 
 
@@ -2772,3 +2807,267 @@ def test_build_user_content_names_the_inline_pdf() -> None:
         "file_data": "data:application/pdf;base64,JVBERi0xLjQgeA==",
         "filename": "document.pdf",
     }
+
+
+# ---- Review fixes: truncation, time limit, late final chunk, tool names ----
+
+
+def _sse(events: list[dict[str, Any]], *, done: bool = False) -> bytes:
+    import json
+
+    body = "".join(f"data: {json.dumps(event)}\n\n" for event in events)
+    return (body + ("data: [DONE]\n\n" if done else "")).encode()
+
+
+_ANTHROPIC_EVENTS: list[dict[str, Any]] = [
+    {
+        "type": "message_start",
+        "message": {
+            "id": "m",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-sonnet-4-5",
+            "content": [],
+            "stop_reason": None,
+            "usage": {"input_tokens": 10, "output_tokens": 1},
+        },
+    },
+    {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+    {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "hel"}},
+    {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "lo"}},
+    {"type": "content_block_stop", "index": 0},
+    {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 5}},
+    {"type": "message_stop"},
+]
+
+_OPENAI_EVENTS: list[dict[str, Any]] = [
+    {
+        "id": "c",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": "gpt-4o",
+        "choices": [
+            {"index": 0, "delta": {"role": "assistant", "content": "hel"}, "finish_reason": None}
+        ],
+    },
+    {
+        "id": "c",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": "gpt-4o",
+        "choices": [{"index": 0, "delta": {"content": "lo"}, "finish_reason": "stop"}],
+    },
+]
+
+
+@pytest.mark.parametrize("provider", ["anthropic", "openai"])
+def test_a_stream_cut_before_the_providers_finish_is_retried(
+    monkeypatch: pytest.MonkeyPatch, provider: str
+) -> None:
+    """litellm fills in ``finish_reason="stop"`` when a provider stream simply
+    ends, so a connection closed cleanly mid-response used to come back as a
+    complete (truncated) answer. The first response here is cut after "hel";
+    it is retried, and the full one is returned."""
+    from litellm.llms.custom_httpx.http_handler import HTTPHandler
+
+    if provider == "anthropic":
+        model, full, cut = "anthropic/claude-sonnet-4-5", _ANTHROPIC_EVENTS, _ANTHROPIC_EVENTS[:3]
+        done = False
+    else:
+        model, full, cut = "gpt-4o", _OPENAI_EVENTS, _OPENAI_EVENTS[:1]
+        done = True
+    bodies = [_sse(cut, done=done), _sse(full, done=done)]
+    requests = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal requests
+        body = bodies[min(requests, len(bodies) - 1)]
+        requests += 1
+        return httpx.Response(
+            200, headers={"content-type": "text/event-stream"}, content=body, request=request
+        )
+
+    http_client = httpx.Client(transport=httpx.MockTransport(handler))
+    if provider == "anthropic":
+        client: Any = HTTPHandler(client=http_client)
+    else:
+        import openai
+
+        client = openai.OpenAI(api_key="k", http_client=http_client, max_retries=0)
+    monkeypatch.setattr("time.sleep", lambda *_args, **_kwargs: None)
+
+    result = llm._completion_with_retry(
+        {
+            "model": model,
+            "messages": [{"role": "user", "content": "x"}],
+            "stream": True,
+            "client": client,
+            "api_key": "k",
+        }
+    )
+
+    assert requests == 2
+    assert result.choices[0].message.content == "hello"
+
+
+def test_a_stream_whose_final_chunk_arrives_past_the_deadline_is_kept(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The chunk that carries the finish reason arrives at 10.5 s of a 10 s
+    budget: the response was generated (and billed) in full, so it is returned,
+    not discarded as a deadline failure."""
+    clock = _Clock(monkeypatch)
+
+    class FinalChunkLate(_FixtureStream):
+        def __iter__(self) -> Any:
+            items = list(list.__iter__(self))
+            for chunk in items[:-1]:
+                clock.now += 1.0
+                yield chunk
+            clock.now = 10.5
+            yield items[-1]
+
+    fixture = _tool_stream()
+    monkeypatch.setattr(
+        "litellm.completion", lambda **_kwargs: FinalChunkLate(list(fixture), fixture.chunks)
+    )
+
+    result = llm._completion_with_retry(
+        {"model": "gpt-4o", "messages": [], "stream": True, llm.STREAM_DEADLINE_KWARG: 10}
+    )
+
+    assert result.choices[0].message.content == "working"
+    usage = extract_cost_and_tokens(result)
+    assert (usage["prompt_tokens"], usage["completion_tokens"]) == (21, 8)
+
+
+def test_a_time_limit_that_passes_mid_stream_stops_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``time_limit`` caps each attempt's read timeout, and is checked as each
+    chunk arrives too: a stream still running at the limit is stopped and the
+    provider stream closed, rather than billed on past it."""
+    from dgml_core.errors import TimeLimitExceeded
+    from dgml_core.time_limits import time_limit
+
+    clock = _Clock(monkeypatch)
+    closed: list[bool] = []
+    seen: list[dict[str, Any]] = []
+
+    class Provider:
+        def close(self) -> None:
+            closed.append(True)
+
+    class Slow(_FixtureStream):
+        completion_stream = Provider()
+
+        def __iter__(self) -> Any:
+            for chunk in list.__iter__(self):
+                clock.now += 3.0
+                yield chunk
+
+    fixture = _tool_stream()
+
+    def completion(**kwargs: Any) -> Any:
+        seen.append(kwargs)
+        return Slow(list(fixture), fixture.chunks)
+
+    monkeypatch.setattr("litellm.completion", completion)
+
+    with time_limit(5), pytest.raises(TimeLimitExceeded):
+        llm._completion_with_retry(
+            {"model": "gpt-4o", "messages": [], "stream": True, "timeout": 1800}
+        )
+
+    assert len(seen) == 1
+    assert seen[0]["timeout"] == 5  # the read timeout is capped at the time left
+    assert closed == [True]
+
+
+def test_a_stream_error_keeps_its_provider_cause(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.exceptions import APIConnectionError
+
+    """The error re-raised after the last attempt is the provider's own, with
+    its cause chain intact (not replaced by the internal stream wrapper)."""
+    transport = httpx.RemoteProtocolError("peer closed connection")
+
+    def completion(**_kwargs: Any) -> Any:
+        def chunks() -> Any:
+            yield _tool_stream()[0]
+            error = APIConnectionError(
+                message="stream dropped", llm_provider="openai", model="gpt-4o"
+            )
+            raise error from transport
+
+        return chunks()
+
+    monkeypatch.setattr("litellm.completion", completion)
+    monkeypatch.setattr("time.sleep", lambda *_args, **_kwargs: None)
+
+    with pytest.raises(APIConnectionError) as caught:
+        llm._completion_with_retry({"model": "gpt-4o", "messages": [], "stream": True})
+
+    assert caught.value.__cause__ is transport
+    assert not isinstance(caught.value.__context__, llm._StreamConsumptionError)
+
+
+@pytest.mark.parametrize(
+    ("names", "expected"),
+    [
+        # OpenAI: the name once, in the first delta.
+        (["submit_values", None, None], "submit_values"),
+        # A compatible endpoint repeating the whole name in every delta.
+        (["submit_values", "submit_values", "submit_values"], "submit_values"),
+        # Genuine fragments still concatenate.
+        (["submit_", "values", None], "submit_values"),
+    ],
+)
+def test_tool_call_name_is_not_repeated_onto_itself(names: list[str | None], expected: str) -> None:
+    from litellm.types.utils import (
+        ChatCompletionDeltaToolCall,
+        Delta,
+        Function,
+        ModelResponseStream,
+        StreamingChoices,
+    )
+
+    chunks = [
+        ModelResponseStream(
+            id="s",
+            model="openai/x",
+            choices=[
+                StreamingChoices(
+                    index=0,
+                    delta=Delta(
+                        tool_calls=[
+                            ChatCompletionDeltaToolCall(
+                                index=0,
+                                id="call-1" if position == 0 else None,
+                                type="function",
+                                function=Function(
+                                    name=name, arguments="{}" if position == 0 else ""
+                                ),
+                            )
+                        ]
+                    ),
+                    finish_reason="tool_calls" if position == len(names) - 1 else None,
+                )
+            ],
+        )
+        for position, name in enumerate(names)
+    ]
+
+    rebuilt = llm._consume_stream(iter(chunks), model="openai/x")
+
+    assert rebuilt is not None
+    assert rebuilt.choices[0].message.tool_calls[0].function.name == expected
+
+
+def test_a_stream_reporting_no_usage_is_warned_about_once(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(llm, "_WARNED_NO_STREAM_USAGE", set())
+    for _ in range(2):
+        fixture = _tool_stream(include_usage=False)
+        llm._consume_stream(_FixtureStream(list(fixture), fixture.chunks), model="openai/x")
+
+    warnings = [r for r in caplog.records if "report no usage" in r.getMessage()]
+    assert len(warnings) == 1
