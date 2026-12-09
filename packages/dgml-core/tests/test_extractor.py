@@ -58,7 +58,7 @@ from dgml_core.errors import (
 )
 from dgml_core.extraction import auto_extract, extract_file, extraction_config
 from dgml_core.extraction_schema import parse_rnc
-from dgml_core.extraction_xml import dgml_xml_to_values
+from dgml_core.extraction_xml import DG_NS, dgml_xml_to_values
 from dgml_core.extractor import (
     ExtractionRequest,
     ExtractorConfig,
@@ -69,6 +69,7 @@ from dgml_core.extractor import (
     make_extractor,
     output_from_json,
     output_to_json,
+    output_values,
     validate_extractor_output,
     vocabulary_problems,
 )
@@ -105,17 +106,30 @@ from .test_grounded import (
 HELLO_WORLD_BOX = [100, 210, 290, 242]
 
 
-def good_output(**extra: Any) -> ExtractorOutput:
+def good_values() -> dict[str, Any]:
     """A tree for the `title` schema whose one box reads as its text."""
-    return ExtractorOutput(
-        values={
-            "title": {
-                "text": "Hello world",
-                "locations": [{"page_number": 1, "bounding_box": list(HELLO_WORLD_BOX)}],
-            }
-        },
-        **extra,
+    return {
+        "title": {
+            "text": "Hello world",
+            "locations": [{"page_number": 1, "bounding_box": list(HELLO_WORLD_BOX)}],
+        }
+    }
+
+
+def good_output(**extra: Any) -> ExtractorOutput:
+    return ExtractorOutput(values=good_values(), **extra)
+
+
+def dgml_doc(body: str, *, head: str = "") -> str:
+    """A DGML document whose root holds a ``dg:extraction`` with *body*."""
+    return (
+        f'{head}<dg:chunk xmlns:dg="{DG_NS}" xmlns:docset="http://www.dgml.io/test#">'
+        f"<dg:extraction>{body}</dg:extraction></dg:chunk>"
     )
+
+
+#: :func:`good_values` as a DGML document.
+GOOD_XML = dgml_doc('<docset:title dg:origin="1 100 210 290 242">Hello world</docset:title>')
 
 
 class FakeExtractor(ValueExtractor):
@@ -1042,6 +1056,220 @@ def test_output_json_round_trip() -> None:
     assert output_from_json(named, extractor="second") is None
 
 
+def test_a_record_holds_values_only_and_one_without_an_xml_key_loads() -> None:
+    record = {
+        "extractor": "first",
+        "values": _contract(),
+        "model": "m",
+        "usage": None,
+        "stats": None,
+        "tool_calls": 1,
+    }
+    out = ExtractorOutput(values=_contract(), model="m", tool_calls=1)
+    assert output_from_json(json.dumps(record).encode(), extractor="first") == out
+    assert json.loads(output_to_json(out, extractor="first")) == record
+    # An XML output is not recordable: it would replay as an output with neither form.
+    with pytest.raises(ValueError, match="holds values"):
+        output_to_json(ExtractorOutput(xml=_CONTRACT_XML), extractor="first")
+
+
+# ---------------------------------------------------------------------------
+# The XML form
+# ---------------------------------------------------------------------------
+
+
+def _vendor(attrs: str = 'dg:origin="1 10 10 50 20"', text: str = "Acme") -> str:
+    return (
+        f"<docset:Contract><docset:VendorName {attrs}>{text}</docset:VendorName></docset:Contract>"
+    )
+
+
+#: :func:`_contract` as a DGML document.
+_CONTRACT_XML = dgml_doc(
+    """
+    <docset:Contract>
+      <docset:VendorName dg:origin="1 10 10 50 20">Acme</docset:VendorName>
+      <docset:LineItems>
+        <docset:LineItem>
+          <docset:Quantity dg:value="2" dg:origin="1 10 10 50 20">2</docset:Quantity>
+          <docset:UnitPrice dg:value="5" dg:origin="1 60 10 90 20">$5</docset:UnitPrice>
+        </docset:LineItem>
+      </docset:LineItems>
+      <docset:Kind dg:value="a" dg:origin="1 10 10 50 20">A</docset:Kind>
+    </docset:Contract>
+    """
+)
+
+
+def test_xml_is_keyword_only_and_the_other_fields_keep_their_positions() -> None:
+    assert ExtractorOutput({"a": 1}, "m") == ExtractorOutput(values={"a": 1}, model="m")
+    with pytest.raises(TypeError):
+        ExtractorOutput({}, "m", None, None, 0, "<a/>")  # type: ignore[misc]
+
+
+def test_an_xml_output_converts_to_the_tree_and_is_checked_the_same() -> None:
+    vocab = parse_rnc(_CONTRACT_RNC)
+    for xml in (_CONTRACT_XML, _CONTRACT_XML.encode()):
+        assert output_values(ExtractorOutput(xml=xml), vocab=vocab) == _contract()
+        _validate(ExtractorOutput(xml=xml))
+    # Bytes may declare their encoding; text may not (below).
+    declared = '<?xml version="1.0" encoding="ISO-8859-1"?>' + dgml_doc(_vendor(text="Café"))
+    tree = output_values(ExtractorOutput(xml=declared.encode("iso-8859-1")), vocab=vocab)
+    assert tree["Contract"]["VendorName"]["text"] == "Café"
+
+
+def test_an_xml_outputs_evidence_chunk_becomes_evidence() -> None:
+    xml = dgml_doc(
+        '<dg:chunk xml:id="c1" dg:origin="1 10 10 50 20">Acme Co</dg:chunk>'
+        + _vendor('dg:inputs="#c1" dg:method="inferred"')
+    )
+    tree = output_values(ExtractorOutput(xml=xml), vocab=parse_rnc(_CONTRACT_RNC))
+    assert tree == {
+        "Contract": {
+            "VendorName": {
+                "text": "Acme",
+                "method": "inferred",
+                "evidence": [{"text": "Acme Co", "locations": [_loc()]}],
+            }
+        }
+    }
+    _validate(ExtractorOutput(xml=xml))
+
+
+@pytest.mark.parametrize(
+    ("output", "match"),
+    [
+        (ExtractorOutput(), "neither values nor xml"),
+        (ExtractorOutput(values={}, xml=_CONTRACT_XML), "both values and xml"),
+        (ExtractorOutput(xml=3), "xml must be bytes or str, got int"),  # type: ignore[arg-type]
+        (ExtractorOutput(xml="<a><b></a>"), "xml is not well-formed XML"),
+        (ExtractorOutput(xml=b""), "xml is not well-formed XML"),
+        (ExtractorOutput(xml=dgml_doc(_vendor(), head="<!DOCTYPE c>")), "xml has a DOCTYPE"),
+        (
+            ExtractorOutput(
+                xml=dgml_doc(_vendor(text="A&a;e"), head='<!DOCTYPE c [<!ENTITY a "cm">]>').encode()
+            ),
+            "xml has a DOCTYPE",
+        ),
+        (
+            ExtractorOutput(xml='<?xml version="1.0" encoding="utf-8"?>' + _CONTRACT_XML),
+            "xml cannot be parsed as text: .*encoding declaration",
+        ),
+        # Not "nothing found": an error document, an empty root, a document
+        # tree alone, and another URI for ``dg``.
+        (ExtractorOutput(xml="<error>rate limited</error>"), "xml has no dg:extraction element"),
+        (ExtractorOutput(xml=f'<dg:chunk xmlns:dg="{DG_NS}"/>'), "xml has no dg:extraction"),
+        (
+            ExtractorOutput(xml=dgml_doc(_vendor()).replace("dg:extraction>", "dg:chunk>")),
+            "xml has no dg:extraction",
+        ),
+        (
+            ExtractorOutput(xml=dgml_doc(_vendor()).replace(DG_NS, "http://dgml.io/ns/dg")),
+            "xml has no dg:extraction",
+        ),
+    ],
+)
+def test_an_output_that_is_not_one_readable_form_is_invalid(
+    output: ExtractorOutput, match: str
+) -> None:
+    with pytest.raises(ExtractorOutputInvalid, match=match):
+        _validate(output)
+
+
+@pytest.mark.parametrize(
+    ("body", "problem"),
+    [
+        ("<docset:Extra>x</docset:Extra>", "Extra: unknown key"),
+        # An evidence chunk nothing names is a top-level element like any other.
+        ('<dg:chunk xml:id="c1" dg:origin="1 10 10 50 20">x</dg:chunk>', "chunk: unknown key"),
+        (_vendor('dg:origin="1 10 10 50 120"'), "bounding_box: outside the page"),
+        (_vendor('dg:origin="3 10 10 50 20"'), "page_number: must be an int in 1..2"),
+        (_vendor('dg:origin="1 50 10 10 20"'), "bounding_box: needs left < right"),
+        # What the converter would read past: a box that is not five whole
+        # numbers, and a child element, which ends the text it reads.
+        (
+            _vendor('dg:origin="1 10.5 10 50 20; 1 60 10 90 20"'),
+            "Contract.VendorName: dg:origin box '1 10.5 10 50 20' is not five whole numbers",
+        ),
+        (_vendor('dg:origin="1,10,10,50,20"'), "dg:origin box '1,10,10,50,20' is not five"),
+        (_vendor('dg:origin="1 10 10 50"'), "dg:origin box '1 10 10 50' is not five"),
+        (
+            '<dg:chunk xml:id="c1" dg:origin="1 10 10 50 2x">Acme Co</dg:chunk>'
+            + _vendor('dg:inputs="#c1" dg:method="inferred"'),
+            "dg:chunk #c1: dg:origin box '1 10 10 50 2x' is not five whole numbers",
+        ),
+        (
+            '<dg:chunk xml:id="c1" dg:origin="1 10 10 50 20">Acme <b>Co</b> Ltd</dg:chunk>'
+            + _vendor('dg:inputs="#c1" dg:method="inferred"'),
+            "dg:chunk #c1: holds a <b> element; an evidence chunk holds text only",
+        ),
+        (
+            _vendor(text="Acme <b>Corp</b> Inc"),
+            "Contract.VendorName: holds a <b> element; a value's element holds text only",
+        ),
+        (
+            _vendor(
+                'dg:inputs="#c1" dg:method="inferred"',
+                '<dg:chunk xml:id="c1" dg:origin="1 10 10 50 20">Acme Co</dg:chunk>Acme',
+            ),
+            "Contract.VendorName: holds a <chunk> element",
+        ),
+    ],
+)
+def test_an_xml_outputs_tree_gets_the_rules_of_the_values_form(body: str, problem: str) -> None:
+    with pytest.raises(ExtractorOutputInvalid) as exc:
+        _validate(ExtractorOutput(xml=dgml_doc(body)))
+    assert problem in str(exc.value)
+
+
+def test_an_xml_outputs_text_is_read_past_comments_and_instructions() -> None:
+    vocab = parse_rnc(_CONTRACT_RNC)
+    for text in ("Acme <!-- c -->Corp", "Acme <?x y?>Corp", "<!-- c -->Acme Corp", "Acme Corp"):
+        xml = dgml_doc("<!-- c -->" + _vendor(text=text + "<!-- c -->"))
+        tree = output_values(ExtractorOutput(xml=xml), vocab=vocab)
+        assert tree["Contract"]["VendorName"]["text"] == "Acme Corp"
+
+
+def test_an_xml_output_may_be_the_extraction_element_alone() -> None:
+    xml = dgml_doc(_vendor()).replace("<dg:extraction>", "").replace("</dg:extraction>", "")
+    xml = xml.replace("dg:chunk", "dg:extraction")
+    tree = output_values(ExtractorOutput(xml=xml), vocab=parse_rnc(_CONTRACT_RNC))
+    assert tree == {"Contract": {"VendorName": {"text": "Acme", "locations": [_loc()]}}}
+    # A trailing separator is not a box.
+    spaced = dgml_doc(_vendor('dg:origin=" 1 10 10 50 20 ; "'))
+    assert output_values(ExtractorOutput(xml=spaced), vocab=parse_rnc(_CONTRACT_RNC)) == tree
+
+
+def test_what_the_converter_leaves_out_of_an_xml_output() -> None:
+    """Unlike the values form, which refuses each of these."""
+    vocab = parse_rnc(_CONTRACT_RNC)
+
+    def tree(body: str) -> Any:
+        return output_values(ExtractorOutput(xml=dgml_doc(body)), vocab=vocab)
+
+    # A ``dg:method`` that is not one of the three: the value reads as printed.
+    assert tree(_vendor('dg:method="guessed"')) == {
+        "Contract": {"VendorName": {"text": "Acme", "locations": []}}
+    }
+    # A nested element the schema does not declare, and all but the last of a
+    # repeated one.
+    body = _vendor(text="First") + _vendor().replace(
+        "</docset:Contract>", "<docset:Nope>x</docset:Nope></docset:Contract>"
+    )
+    assert tree(body) == {"Contract": {"VendorName": {"text": "Acme", "locations": [_loc()]}}}
+    # An id in a discarded repeat names nothing: the reference stays as
+    # written, and does not become the same path in the one taken.
+    body = _vendor('xml:id="x1" dg:origin="1 10 10 50 20"', "First") + _vendor().replace(
+        "</docset:Contract>",
+        '<docset:Kind dg:inputs="#x1" dg:method="inferred" dg:value="a">A</docset:Kind>'
+        "</docset:Contract>",
+    )
+    assert tree(body)["Contract"] == {
+        "VendorName": {"text": "Acme", "locations": [_loc()]},
+        "Kind": {"text": "A", "value": "a", "inputs": ["#x1"], "method": "inferred"},
+    }
+
+
 # ---------------------------------------------------------------------------
 # The GROUNDED run
 # ---------------------------------------------------------------------------
@@ -1075,6 +1303,30 @@ def test_grounded_extractor_replaces_the_phases(workspace: Workspace, fake: str)
     assert type(ext["outcome"]) is str and type(ext["boxes_verified"]) is str
     assert stats["matching"]["total_locations"] == 1
     assert stats["phases"]["phase3"]["page_calls"] == 0
+
+
+def _without_durations(node: Any) -> Any:
+    if isinstance(node, dict):
+        return {k: _without_durations(v) for k, v in node.items() if not k.endswith("duration_s")}
+    return [_without_durations(v) for v in node] if isinstance(node, list) else node
+
+
+def test_an_xml_output_writes_what_the_equivalent_tree_writes(
+    workspace: Workspace, fake: str
+) -> None:
+    fid = "f1aaaaaaaaaa"
+    ds_id = _seed(workspace, fid)
+    telemetry: dict[str, Any] = {"model": "m", "tool_calls": 2, "usage": {"cost_usd": 0.5}}
+    runs = []
+    for output in (good_output(**telemetry), ExtractorOutput(xml=GOOD_XML, **telemetry)):
+        FakeExtractor.outputs[fid] = output
+        result = extract_values(workspace, ds_id, fid, config=_config(fake))
+        assert result.extractor == NAME
+        written = workspace.blobs.get_blob(result.xml_key)
+        runs.append((result.values, written, _without_durations(result.stats)))
+    assert runs[0] == runs[1]
+    assert runs[1][0]["title"]["locations"] == [{"page_number": 1, "bounding_box": HELLO_WORLD_BOX}]
+    assert runs[1][2]["extractor"]["usage"] == {"cost_usd": 0.5}
 
 
 def test_request_carries_the_docset_and_reads_content_on_each_call(
@@ -1239,14 +1491,14 @@ def test_provenance_is_normalized_like_the_models(workspace: Workspace, fake: st
     """A boxed leaf loses a stray ``method``; an empty ``value`` goes."""
     fid = "f1aaaaaaaaaa"
     ds_id = _seed(workspace, fid)
-    out = good_output()
-    out.values["title"]["method"] = "inferred"
-    out.values["title"]["value"] = ""
-    FakeExtractor.outputs[fid] = out
+    tree = good_values()
+    tree["title"]["method"] = "inferred"
+    tree["title"]["value"] = ""
+    FakeExtractor.outputs[fid] = ExtractorOutput(values=tree)
     result = extract_values(workspace, ds_id, fid, config=_config(fake))
     assert "method" not in result.values["title"] and "value" not in result.values["title"]
     # The extractor's own tree is untouched: dgml worked on a copy.
-    assert out.values["title"]["method"] == "inferred"
+    assert tree["title"]["method"] == "inferred"
 
 
 def test_telemetry_is_merged_and_carried(workspace: Workspace, fake: str) -> None:
@@ -1422,6 +1674,47 @@ def test_fallback_on_invalid_output(workspace: Workspace, fake: str) -> None:
     assert result.extractor is None
     ext = result.stats["extractor"]
     assert ext["outcome"] == "invalid" and "nope: unknown key" in ext["error"]
+
+
+@pytest.mark.parametrize(
+    "xml",
+    [
+        "<a><b></a>",
+        dgml_doc("", head="<!DOCTYPE c>"),
+        '<?xml version="1.0" encoding="x"?><a/>',
+        "<error>rate limited</error>",
+    ],
+)
+def test_an_xml_output_dgml_cannot_read_falls_back_or_fails(
+    workspace: Workspace, fake: str, xml: str
+) -> None:
+    fid = "f1aaaaaaaaaa"
+    ds_id = _seed(workspace, fid)
+    FakeExtractor.outputs[fid] = ExtractorOutput(xml=xml, usage={"cost_usd": 0.5})
+    with patch("litellm.completion", return_value=_phase1(_PHASE1_VALUES)):
+        result = extract_values(workspace, ds_id, fid, config=_config(fake))
+    assert result.extractor is None and result.usage["cost_usd"] == 0.5
+    ext = result.stats["extractor"]
+    assert ext["outcome"] == "invalid" and "ExtractorOutput.xml" in ext["error"]
+
+    with pytest.raises(ExtractorOutputInvalid, match=r"ExtractorOutput\.xml") as exc:
+        extract_values(workspace, ds_id, fid, config=_config(fake, fallback=False))
+    assert exc.value.code == "EXTRACTOR_OUTPUT_INVALID"
+    assert str(exc.value).startswith(f"extractor {NAME} failed: ExtractorOutput.xml ")
+
+
+def test_an_xml_output_with_unreadable_boxes_falls_back(workspace: Workspace, fake: str) -> None:
+    """Not written with every value dropped, as boxes left out would be."""
+    fid = "f1aaaaaaaaaa"
+    ds_id = _seed(workspace, fid)
+    FakeExtractor.outputs[fid] = ExtractorOutput(
+        xml=GOOD_XML.replace("1 100 210 290 242", "1 100.0 210.0 290.0 242.0")
+    )
+    with patch("litellm.completion", return_value=_phase1(_PHASE1_VALUES)):
+        result = extract_values(workspace, ds_id, fid, config=_config(fake))
+    assert result.extractor is None
+    ext = result.stats["extractor"]
+    assert ext["outcome"] == "invalid" and "title: dg:origin box" in ext["error"]
 
 
 def test_fallback_keeps_the_extractors_spend(workspace: Workspace, fake: str) -> None:
@@ -2189,6 +2482,45 @@ def test_sync_run_under_a_job_records_the_output(workspace: Workspace, fake: str
     assert FakeExtractor.calls == [fid]  # the resume replayed the record
 
 
+@pytest.mark.parametrize("batch", [False, True])
+def test_a_job_records_an_xml_outputs_tree_and_replays_it(
+    workspace: Workspace, fake: str, batch: bool
+) -> None:
+    ds_id, fids = _seed_many(workspace, 2)
+    for fid in fids:
+        FakeExtractor.outputs[fid] = ExtractorOutput(xml=GOOD_XML, model="m")
+    config = dataclasses.replace(
+        _config(fake, fallback=False), values_model="nobatchprovider/some-model"
+    )
+
+    def run() -> dict[str, Any]:
+        if batch:
+            many = extract_values_many(
+                workspace, ds_id, fids, config=config, batch=True, poll_interval_s=0
+            )
+            return {fid: getattr(o, "values", o) for fid, o in many.outcomes.items()}
+        return {fid: extract_values(workspace, ds_id, fid, config=config).values for fid in fids}
+
+    session = start_session(workspace, command="x", argv=["x"], job_id=None, wait=True)
+    first = run()
+    session.persist()
+    for fid in fids:
+        recorded = session.recorded_input(f"extractor/{ds_id}/{fid}.json")
+        assert recorded is not None
+        record = json.loads(recorded)
+        # The tree as validated, and no XML.
+        assert set(record) == {"extractor", "values", "model", "usage", "stats", "tool_calls"}
+        assert record["values"] == good_values() and record["model"] == "m"
+    session.close(BatchPending(session.job_id, submitted_batches=0, requests_in_flight=0))
+
+    calls = len(FakeExtractor.calls)
+    resumed = start_session(workspace, command="x", argv=["x"], job_id=session.job_id, wait=True)
+    assert run() == first
+    resumed.close(None)
+    assert len(FakeExtractor.calls) == calls  # the resume replayed the records
+    assert first[fids[0]]["title"]["locations"][0]["bounding_box"] == HELLO_WORLD_BOX
+
+
 def _crash_on_init(self: FakeExtractor, config: ExtractorConfig) -> None:
     raise RuntimeError("credential gone")
 
@@ -2245,7 +2577,7 @@ def test_sync_run_under_a_job_keeps_an_invalid_outputs_cost(
     extractor spent, exactly as without one; it is not recorded."""
     fid = "f1aaaaaaaaaa"
     ds_id = _seed(workspace, fid)
-    bad = good_output().values
+    bad = good_values()
     bad["title"]["locations"][0]["page_number"] = 9
     FakeExtractor.outputs[fid] = ExtractorOutput(values=bad, usage={"cost_usd": 0.5})
     session = start_session(workspace, command="x", argv=["x"], job_id=None, wait=True)

@@ -167,7 +167,22 @@ recorded under the job (`inputs/extractor/…`, with the name) for replay. A
 resume reads the docset's binding again, as it reads the config again, and a
 record under another extractor's name is not replayed. The DGML does
 not name the extractor (no `dg:` attribute the spec lacks); payloads, stats and
-usage rows hold the name, and the stats block the provider too. See
+usage rows hold the name, and the stats block the provider too.
+
+An output sets one of `values` and `xml` (a DGML document with a
+`dg:extraction` element), chosen per output. `output_values` is the one place
+an output becomes its tree: an `xml` output is parsed by `parse_supplied_xml`
+(no entity expansion; a DOCTYPE or `str` with an encoding declaration is
+refused; comments and processing instructions are dropped) and converted by
+`root_to_values`, the conversion behind `dgml_xml_to_values`. So a change to
+that conversion changes what an extractor's XML means. `output_values` is
+stricter than a file read where leniency would lose a value silently: it
+refuses a document with no `dg:extraction`, and passes `problems=` so a
+malformed `dg:origin` box or a child element in a value or evidence chunk is
+refused too. Anything else the conversion does not recognise is still ignored
+silently, and the docs say so: add a refusal only for a likely mistake. `take_output` converts once, holds the tree on the run
+(`extractor_values`), and the job record is written from it: a record holds
+`values` only. See
 [docs/custom-extractors.md](../../docs/custom-extractors.md).
 
 ## PDF engines
