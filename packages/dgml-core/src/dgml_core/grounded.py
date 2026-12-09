@@ -121,7 +121,8 @@ from .extractor import (
     make_extractor,
     output_from_json,
     output_to_json,
-    validate_extractor_output,
+    output_values,
+    validate_output_values,
 )
 from .files import FileStore
 from .llm import (
@@ -1539,6 +1540,8 @@ class _FileExtraction:
         self.extractor_tool_calls = 0
         self.extractor_usage: dict[str, Any] | None = None
         self.extractor_details: dict[str, Any] | None = None
+        #: The accepted output's tree as validated (an XML output's, converted).
+        self.extractor_values: dict[str, Any] | None = None
         self.extractor_locations = 0
         self.boxes_verified: BoxesVerified | None = None
         #: ``(extractor name, error)`` when the extractor failed and dgml fell back.
@@ -1672,18 +1675,19 @@ class _FileExtraction:
         # kept (as _run_extractor_batch does): a rejected output is not
         # recorded, and bad telemetry was dropped rather than failing the encode.
         if took and job is not None and recorded is None:
-            assert isinstance(outcome, ExtractorOutput)
-            job.record_input(
-                self.input_name(), output_to_json(self.kept_output(outcome), extractor=name)
-            )
+            job.record_input(self.input_name(), output_to_json(self.kept_output(), extractor=name))
         return took
 
-    def validate(self, output: Any) -> None:
-        """:func:`validate_extractor_output` for this file."""
+    def output_tree(self, output: Any) -> dict[str, Any]:
+        """*output*'s values tree (an XML output's, converted), checked as
+        :func:`~dgml_core.extractor.validate_extractor_output` checks it for
+        this file."""
         request = self.request
-        validate_extractor_output(
-            output, vocab=self.vocab, page_count=request.page_count, page_size=request.page_size
+        values = output_values(output, vocab=self.vocab)
+        validate_output_values(
+            values, vocab=self.vocab, page_count=request.page_count, page_size=request.page_size
         )
+        return values
 
     def take_output(self, outcome: ExtractorOutput | Exception) -> bool:
         """Take what the extractor produced for this file: validate it, record
@@ -1695,6 +1699,7 @@ class _FileExtraction:
         assert config is not None
         label = config.label
         error: Exception | None = None
+        values: dict[str, Any] | None = None
         if isinstance(outcome, Exception):
             error = outcome
             self.extractor_outcome = ExtractorOutcome.FAILED
@@ -1703,13 +1708,14 @@ class _FileExtraction:
             # when its tree is rejected and dgml falls back.
             self._take_telemetry(outcome)
             try:
-                self.validate(outcome)
+                values = self.output_tree(outcome)
             except ExtractorOutputInvalid as exc:
                 error = exc
                 self.extractor_outcome = ExtractorOutcome.INVALID
         if error is None:
-            assert isinstance(outcome, ExtractorOutput)
-            self._take_values(outcome)
+            assert values is not None
+            self.extractor_values = values
+            self._take_values(values)
             self.extractor_used = label
             self.extractor_outcome = ExtractorOutcome.OK
             self.phase1_duration = self.extractor_duration
@@ -1757,23 +1763,25 @@ class _FileExtraction:
         if self.extractor_usage is not None:
             add_partial(self.phase1_totals, {**_empty_totals(), **self.extractor_usage})
 
-    def kept_output(self, output: ExtractorOutput) -> ExtractorOutput:
-        """*output* as dgml kept it: its validated tree with the telemetry
-        :meth:`_take_telemetry` cleaned, so the job record always encodes."""
+    def kept_output(self) -> ExtractorOutput:
+        """The accepted output as dgml kept it: its validated tree (never its
+        XML) with the telemetry :meth:`_take_telemetry` cleaned, so the job
+        record always encodes."""
         return ExtractorOutput(
-            values=output.values,
+            values=self.extractor_values,
             model=self.extractor_model,
             usage=self.extractor_usage,
             stats=self.extractor_details,
             tool_calls=self.extractor_tool_calls,
         )
 
-    def _take_values(self, output: ExtractorOutput) -> None:
+    def _take_values(self, validated: dict[str, Any]) -> None:
         """Fold a validated output's tree into the run: a copy (so the
-        extractor keeps its own), through the post-processing the default path
-        runs after phase 1, into the slot :meth:`finish` reads."""
+        extractor and the job record keep the tree as validated), through the
+        post-processing the default path runs after phase 1, into the slot
+        :meth:`finish` reads."""
         self.tool_calls_total += self.extractor_tool_calls
-        values = copy.deepcopy(output.values)
+        values = copy.deepcopy(validated)
         self._postprocess_values(values)
         self.extractor_locations = sum(
             len(leaf["locations"])
@@ -2888,10 +2896,8 @@ def _run_extractor_batch(
             # it kept: a rejected output is not recorded, and bad telemetry
             # was dropped rather than failing the encode.
             if job is not None and pair in fresh_pairs:
-                assert isinstance(outcome, ExtractorOutput)
                 job.record_input(
-                    run.input_name(),
-                    output_to_json(run.kept_output(outcome), extractor=config.name),
+                    run.input_name(), output_to_json(run.kept_output(), extractor=config.name)
                 )
         elif run.fallback is not None:
             fallbacks[f"{pair[0]}/{pair[1]}"] = run.fallback

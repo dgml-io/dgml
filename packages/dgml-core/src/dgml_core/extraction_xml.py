@@ -1302,17 +1302,23 @@ def carry_extraction_over(prior_xml: str, new_xml: str) -> str:
 # ── DGML XML → values tree ───────────────────────────────────────────────────
 
 
-def _locations_from_origin(origin: str | None) -> list[dict[str, Any]]:
+def _locations_from_origin(
+    origin: str | None, malformed: list[str] | None = None
+) -> list[dict[str, Any]]:
+    """*origin*'s boxes. One that is not five ints is left out, and appended
+    to *malformed* when given."""
     if not origin:
         return []
     out: list[dict[str, Any]] = []
     for box in origin.split(";"):
         parts = box.split()
-        if len(parts) != 5:
+        if not parts:
             continue
         try:
             page, x1, y1, x2, y2 = (int(p) for p in parts)
-        except ValueError:
+        except ValueError:  # also a part count other than five
+            if malformed is not None:
+                malformed.append(" ".join(parts))
             continue
         out.append({"page_number": page, "bounding_box": [x1, y1, x2, y2]})
     return out
@@ -1333,12 +1339,37 @@ class _ParseAcc:
     locations}``; ``with_inputs`` holds the leaves whose ``inputs`` still
     carry raw ``#id`` references. :meth:`resolve` rewrites those once the
     whole tree has been walked: a chunk reference moves to the leaf's
-    ``evidence``, a field reference becomes its dotted path."""
+    ``evidence``, a field reference becomes its dotted path.
 
-    def __init__(self) -> None:
+    ``problems``, when a list, collects what the conversion would otherwise
+    lose silently: a malformed ``dg:origin`` box, a child element in a leaf
+    or an evidence chunk."""
+
+    def __init__(self, problems: list[str] | None = None) -> None:
         self.id_paths: dict[str, LeafPath] = {}
         self.chunks: dict[str, dict[str, Any]] = {}
         self.with_inputs: list[dict[str, Any]] = []
+        self.problems = problems
+
+    def locations(self, origin: str | None, where: str) -> list[dict[str, Any]]:
+        """*origin*'s boxes; a malformed one is a problem at *where*."""
+        malformed: list[str] = []
+        out = _locations_from_origin(origin, malformed)
+        if self.problems is not None:
+            self.problems.extend(
+                f"{where}: dg:origin box {box!r} is not five whole numbers" for box in malformed
+            )
+        return out
+
+    def check_text_only(self, el: etree._Element, where: str, what: str) -> None:
+        """*el* is read as ``el.text``: a child element would cut it short."""
+        if self.problems is None:
+            return
+        child = next((c for c in el if isinstance(c.tag, str)), None)
+        if child is not None:
+            self.problems.append(
+                f"{where}: holds a <{_local_name(child)}> element; {what} holds text only"
+            )
 
     def record_chunks(self, container: etree._Element) -> None:
         """Collect the evidence chunks: ``dg:chunk``\\s some ``dg:inputs``
@@ -1355,9 +1386,11 @@ class _ParseAcc:
             xml_id = chunk.get(f"{{{XML_NS}}}id")
             if chunk is container or xml_id not in referenced:
                 continue
+            where = f"dg:chunk #{xml_id}"
+            self.check_text_only(chunk, where, "an evidence chunk")
             self.chunks[xml_id] = {
                 "text": (chunk.text or "").strip(),
-                "locations": _locations_from_origin(chunk.get(ORIGIN_ATTR)),
+                "locations": self.locations(chunk.get(ORIGIN_ATTR), where),
             }
 
     def record(self, el: etree._Element, path: LeafPath) -> None:
@@ -1390,6 +1423,7 @@ def _leaf_value(
 ) -> dict[str, Any]:
     if acc is not None:
         acc.record(el, path)
+        acc.check_text_only(el, path_to_str(path), "a value's element")
     leaf: dict[str, Any] = {"text": (el.text or "").strip()}
     dg_value = el.get(f"{{{DG_NS}}}value")
     if dg_value is not None:
@@ -1402,7 +1436,11 @@ def _leaf_value(
     # A 0.7 computed element with no sources has no boxes either: it reads
     # as a bare value (no locations), not as a printed one.
     if origin is not None or (method is None and not is_legacy_computed(el)):
-        leaf["locations"] = _locations_from_origin(origin)
+        leaf["locations"] = (
+            acc.locations(origin, path_to_str(path))
+            if acc is not None
+            else _locations_from_origin(origin)
+        )
     if inputs:
         leaf["inputs"] = inputs
         if acc is not None:
@@ -1516,24 +1554,69 @@ def dgml_xml_to_values(xml: str | bytes, *, vocab: Vocabulary | None = None) -> 
     root's own children.
     """
     root = etree.fromstring(xml.encode("utf-8") if isinstance(xml, str) else xml)
+    return root_to_values(root, vocab=vocab)
+
+
+def root_to_values(
+    root: etree._Element,
+    *,
+    vocab: Vocabulary | None = None,
+    problems: list[str] | None = None,
+) -> dict[str, Any]:
+    """:func:`dgml_xml_to_values` over an already parsed document.
+
+    With *problems*, what the conversion reads past is appended to it as
+    ``"<where>: <why>"`` lines: a ``dg:origin`` box that is not five whole
+    numbers, and a child element in a value's element or an evidence chunk
+    (only its leading text is read)."""
     container = next((c for c in root if c.tag == EXTRACTION_TAG), root)
     out: dict[str, Any] = {}
-    acc = _ParseAcc()
+    acc = _ParseAcc(problems)
     acc.record_chunks(container)
-    if vocab is not None:
-        by_name = {t.name: t for t in vocab.roots}
-        for child in _value_children(container, acc):
-            name = _local_name(child)
-            tag = by_name.get(name)
-            out[name] = (
-                _element_to_value_vocab(child, tag, (name,), acc)
-                if tag
-                else _element_to_value(child, (name,), acc)
-            )
-        acc.resolve()
-        return out
-    for child in _value_children(container, acc):
-        name = _local_name(child)
-        out[name] = _element_to_value(child, (name,), acc)
+    by_name = {t.name: t for t in vocab.roots} if vocab is not None else {}
+    # Where a name repeats the last is taken, and only it is converted: an
+    # id in a discarded one must not resolve to the same path in the kept.
+    last = {_local_name(c): c for c in _value_children(container, acc)}
+    for name, child in last.items():
+        tag = by_name.get(name)
+        out[name] = (
+            _element_to_value_vocab(child, tag, (name,), acc)
+            if tag
+            else _element_to_value(child, (name,), acc)
+        )
     acc.resolve()
     return out
+
+
+def parse_supplied_xml(xml: str | bytes) -> etree._Element:
+    """Parse XML dgml did not write: no entity expansion, DTD load or network.
+
+    Raises ``ValueError``, worded to follow the name of what was parsed, for:
+
+    - XML that is not well formed.
+    - Any DOCTYPE. Entities are not expanded, and an unexpanded one cuts the
+      element's text short (``pre &a; post`` reads as ``pre``), silently.
+    - Text with an encoding declaration. Text is already decoded, so the
+      declaration can only be wrong: encoded as UTF-8 and parsed under it,
+      non-ASCII text comes back garbled, silently.
+
+    Comments and processing instructions are dropped: left in, one inside an
+    element splits its text, and ``el.text`` is only what precedes it.
+    """
+    parser = etree.XMLParser(
+        resolve_entities=False,
+        no_network=True,
+        load_dtd=False,
+        remove_comments=True,
+        remove_pis=True,
+    )
+    try:
+        # Passed as text, not encoded first, so lxml refuses the declaration.
+        root = etree.fromstring(xml, parser=parser)
+    except etree.XMLSyntaxError as exc:
+        raise ValueError(f"is not well-formed XML: {exc}") from exc
+    except ValueError as exc:
+        raise ValueError(f"cannot be parsed as text: {exc}") from exc
+    if root.getroottree().docinfo.internalDTD is not None:
+        raise ValueError("has a DOCTYPE, which is not accepted")
+    return root
