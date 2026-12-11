@@ -63,6 +63,19 @@ def test_capture_returns_the_body_litellm_would_post_and_sends_nothing() -> None
     assert "test-key" not in str(captured.body)  # the key travels as a header only
 
 
+def test_capture_drops_a_streamed_requests_deadline_from_the_body() -> None:
+    """The total deadline a streamed request carries is not a provider
+    parameter; litellm would copy it into the body a batch sends."""
+    from dgml_core import llm
+
+    kwargs = {**_KWARGS, "stream": True, llm.STREAM_DEADLINE_KWARG: 1800}
+    captured = capture_sync_request(
+        kwargs, seam=HTTPX_HANDLER, reply=_REPLY, api_key="test-key", expect_path="/v1/messages"
+    )
+    assert llm.STREAM_DEADLINE_KWARG not in captured.body
+    assert kwargs[llm.STREAM_DEADLINE_KWARG] == 1800  # the caller's kwargs are untouched
+
+
 def test_capture_leaves_the_callers_kwargs_untouched() -> None:
     before = repr(_KWARGS)
     capture_sync_request(_KWARGS, seam=HTTPX_HANDLER, reply=_REPLY, api_key="k")
@@ -90,3 +103,38 @@ def test_importing_dgml_core_does_not_import_the_batch_package() -> None:
         [sys.executable, "-c", code], capture_output=True, text=True, check=True, env=env
     )
     assert out.stdout.strip().splitlines()[-1] == "[]"
+
+
+@pytest.mark.parametrize(
+    ("model", "reply", "expect_path"),
+    [
+        (
+            "gemini/gemini-2.5-flash",
+            {
+                "candidates": [
+                    {"content": {"role": "model", "parts": [{"text": ""}]}, "finishReason": "STOP"}
+                ]
+            },
+            ":generateContent",
+        ),
+        ("anthropic/claude-haiku-5-5", _REPLY, "/v1/messages"),
+    ],
+)
+def test_capture_of_a_streamed_request_encodes_it_unstreamed(
+    model: str, reply: dict[str, Any], expect_path: str
+) -> None:
+    """Phase 1 and 3 stream; a batch line is answered whole. Left in,
+    ``stream`` sent Gemini to ``:streamGenerateContent`` and the capture failed
+    (so every request fell back to a full-price synchronous call)."""
+    kwargs = {
+        **_KWARGS,
+        "model": model,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+    captured = capture_sync_request(
+        kwargs, seam=HTTPX_HANDLER, reply=reply, api_key="test-key", expect_path=expect_path
+    )
+    assert "stream" not in captured.body
+    assert "stream_options" not in captured.body
+    assert kwargs["stream"] is True  # the caller's kwargs are untouched
