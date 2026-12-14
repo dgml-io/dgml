@@ -89,6 +89,7 @@ from dgml_core.usage import read_events
 
 from .conftest import write_config
 from .test_grounded import (
+    _COMPUTED_RNC,
     DEFAULT_SCHEMA_MODEL,
     DEFAULT_VALUES_MODEL,
     _png_header,
@@ -940,6 +941,14 @@ def test_validate_accepts_a_good_tree_and_nothing_found() -> None:
         "evidence": [{"text": "Acme Co", "locations": [_loc()]}],
     }
     _validate(None, tree)
+    # A calculated value may carry the expression it was computed with.
+    tree["Contract"]["VendorName"] = {
+        "text": "2",
+        "method": "calculated",
+        "inputs": ["LineItems[0].Quantity=2"],
+        "calculation": "$in[1]",
+    }
+    _validate(None, tree)
 
 
 @pytest.mark.parametrize(
@@ -964,6 +973,31 @@ def test_validate_accepts_a_good_tree_and_nothing_found() -> None:
         (lambda t: t["Contract"]["VendorName"].__setitem__("bogus", 3), "VendorName.bogus"),
         (lambda t: t["Contract"]["VendorName"].__setitem__("method", "guessed"), ".method"),
         (lambda t: t["Contract"]["VendorName"].__setitem__("inputs", []), ".inputs"),
+        (
+            lambda t: t["Contract"].__setitem__(
+                "VendorName",
+                {"text": "2", "method": "calculated", "inputs": ["Kind"], "calculation": 3},
+            ),
+            "VendorName.calculation: must be a non-empty string",
+        ),
+        (
+            lambda t: t["Contract"].__setitem__(
+                "VendorName",
+                {"text": "2", "method": "calculated", "inputs": ["Kind"], "calculation": " "},
+            ),
+            "VendorName.calculation: must be a non-empty string",
+        ),
+        (
+            lambda t: t["Contract"].__setitem__(
+                "VendorName",
+                {"text": "2", "method": "inferred", "inputs": ["Kind"], "calculation": "$in[1]"},
+            ),
+            'VendorName.calculation: needs method "calculated"',
+        ),
+        (
+            lambda t: t["Contract"]["VendorName"].__setitem__("calculation", "$in[1]"),
+            'VendorName.calculation: needs method "calculated"',
+        ),
         (lambda t: t["Contract"]["VendorName"].__setitem__("locations", "x"), ".locations: must"),
         (
             lambda t: t["Contract"]["VendorName"]["locations"].append(3),
@@ -1499,6 +1533,57 @@ def test_provenance_is_normalized_like_the_models(workspace: Workspace, fake: st
     assert "method" not in result.values["title"] and "value" not in result.values["title"]
     # The extractor's own tree is untouched: dgml worked on a copy.
     assert tree["title"]["method"] == "inferred"
+
+
+def _word_count_output(inputs: list[str], calculation: str) -> ExtractorOutput:
+    """The `title` tree plus a calculated `word_count` carrying *calculation*."""
+    tree = good_values()
+    tree["word_count"] = {
+        "text": "2",
+        "value": "2",
+        "method": "calculated",
+        "inputs": inputs,
+        "calculation": calculation,
+    }
+    return ExtractorOutput(values=tree)
+
+
+def test_a_calculation_is_written_as_the_extractor_returned_it(
+    workspace: Workspace, fake: str
+) -> None:
+    """A calculated value's ``calculation`` is written as ``dg:calculation``
+    (DGML 0.72) and read back from the XML."""
+    fid = "f1aaaaaaaaaa"
+    ds_id = _seed(workspace, fid)
+    DocSetStore(workspace).set_schema(ds_id, _COMPUTED_RNC)
+    expression = "count(tokenize($in[1]))"
+    FakeExtractor.outputs[fid] = _word_count_output(["title=Hello world"], expression)
+    with patch("litellm.completion", side_effect=AssertionError("no model call expected")):
+        result = extract_values(workspace, ds_id, fid, config=_config(fake))
+
+    assert result.values["word_count"]["calculation"] == expression
+    xml = workspace.blobs.get_blob(result.xml_key).decode("utf-8")
+    assert f'dg:inputs="#title" dg:method="calculated" dg:calculation="{expression}"' in xml
+    vocab = parse_rnc(DocSetStore(workspace).get_schema(ds_id))
+    assert dgml_xml_to_values(xml, vocab=vocab) == result.values
+
+
+def test_a_calculation_is_not_changed_when_dgml_drops_an_input(
+    workspace: Workspace, fake: str
+) -> None:
+    """dgml does not check the expression against the inputs it writes: an
+    input that does not resolve is dropped from ``dg:inputs`` (and counted),
+    and the expression is written as returned."""
+    fid = "f1aaaaaaaaaa"
+    ds_id = _seed(workspace, fid)
+    DocSetStore(workspace).set_schema(ds_id, _COMPUTED_RNC)
+    expression = "count(tokenize($in[1])) + count($in[2])"
+    FakeExtractor.outputs[fid] = _word_count_output(["title=Hello world", "subtitle"], expression)
+    result = extract_values(workspace, ds_id, fid, config=_config(fake))
+
+    xml = workspace.blobs.get_blob(result.xml_key).decode("utf-8")
+    assert f'dg:inputs="#title" dg:method="calculated" dg:calculation="{expression}"' in xml
+    assert result.stats["matching"]["dropped_inputs"] == 1
 
 
 def test_telemetry_is_merged_and_carried(workspace: Workspace, fake: str) -> None:

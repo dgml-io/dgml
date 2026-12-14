@@ -1906,6 +1906,10 @@ class _FileExtraction:
         # usage row and stats sidecar still carry what phase 1 did.
         if self.phase1.refusal is not None:
             raise ValuesExtractionFailed(self.phase1.refusal)
+        # Only a custom extractor supplies ``calculation``. The tool schema
+        # has no such key, so one the model added anyway is removed.
+        for _path, leaf in walk_all_leaves(phase1_values):
+            leaf.pop("calculation", None)
         self._postprocess_values(phase1_values)
         # A value read off the page but returned without locations would be
         # dropped as unverifiable; place it on the first page that prints its

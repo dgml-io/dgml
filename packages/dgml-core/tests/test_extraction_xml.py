@@ -460,6 +460,64 @@ def test_method_member_writes_the_same_xml_and_reads_back_plain() -> None:
     assert method == ValueMethod.CALCULATED and type(method) is str
 
 
+def test_calculation_is_written_as_given_and_reads_back() -> None:
+    """A calculated leaf's ``calculation`` is written as ``dg:calculation``
+    (DGML 0.72) after ``dg:method``, and reading the XML returns the same
+    expression, whatever characters it holds."""
+    vocab = parse_rnc(_INVOICE_RNC)
+    values = _invoice_values()
+    invoice = values["Invoice"]
+    assert isinstance(invoice, dict)
+    expression = "$in[1] * $in[2] + $in[3] * $in[4]"
+    invoice["InvoiceTotal"]["calculation"] = expression
+    xml = standalone_extraction_doc(values, vocab=vocab)
+    assert f'dg:method="calculated" dg:calculation="{expression}"' in xml
+    assert (
+        dgml_xml_to_values(xml, vocab=vocab)["Invoice"]["InvoiceTotal"] == (invoice["InvoiceTotal"])
+    )
+
+    quoted = """if ($in[1] < 2) then "a" else 'b'"""
+    invoice["InvoiceTotal"]["calculation"] = quoted
+    back = dgml_xml_to_values(standalone_extraction_doc(values, vocab=vocab), vocab=vocab)
+    assert back["Invoice"]["InvoiceTotal"]["calculation"] == quoted
+
+
+def test_calculation_in_existing_xml_reads_back() -> None:
+    """A file that already carries ``dg:calculation`` returns it in the values
+    JSON, with or without a schema to read the file by."""
+    xml = _ext(
+        '<docset:Qty xml:id="qty" dg:origin="1 1 1 2 2">3</docset:Qty>'
+        '<docset:Price xml:id="price" dg:origin="1 3 1 4 2">2</docset:Price>'
+        '<docset:Total dg:value="6" dg:inputs="#qty; #price" dg:method="calculated" '
+        'dg:calculation="$qty * $price">6</docset:Total>'
+    )
+    total = dgml_xml_to_values(xml)["Total"]
+    assert total["calculation"] == "$qty * $price"
+    assert (total["method"], total["inputs"]) == ("calculated", ["Qty", "Price"])
+    assert "calculation" not in dgml_xml_to_values(xml)["Qty"]
+
+
+def test_calculation_is_written_only_with_the_calculated_method() -> None:
+    """``dg:calculation`` is allowed only beside ``dg:method="calculated"``.
+    It is not written on an inferred value, on a printed one, or when no
+    input resolves and the method is not written either."""
+    vocab = parse_rnc(_INVOICE_RNC)
+
+    def xml_with(change: dict[str, Any], leaf: str = "InvoiceTotal") -> str:
+        values = _invoice_values()
+        invoice = values["Invoice"]
+        assert isinstance(invoice, dict)
+        invoice[leaf].update({"calculation": "sum($in)", **change})
+        return standalone_extraction_doc(values, vocab=vocab)
+
+    assert 'dg:calculation="sum($in)"' in xml_with({})
+    assert "dg:calculation" not in xml_with({"method": "inferred"})
+    assert "dg:calculation" not in xml_with({}, leaf="VendorName")
+    dangling = xml_with({"inputs": ["Invoice.Bogus"]})
+    assert "dg:method" not in dangling and "dg:calculation" not in dangling
+    assert "dg:calculation" not in xml_with({"calculation": "  "})
+
+
 def test_dangling_inputs_dropped() -> None:
     """Malformed or dangling inputs entries are dropped; when none survive, a
     calculated value can't keep its method (calculated requires inputs), so

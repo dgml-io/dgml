@@ -262,6 +262,18 @@ leaf dict, a container a dict, a collection a list of entries. Every leaf is:
   (`"LineItems[2].Amount=$27.05"`) or `evidence` listing printed text used
   (`{"text": ..., "locations": [...]}`), or `defaulted` with nothing else.
   A value printed in part carries both `locations` and `inputs`.
+- A `calculated` value may carry `calculation`: the XPath 3.1 expression that
+  computes its `value` from what it used, written as `dg:calculation`
+  (DGML 0.72).
+  - `$in` is the sequence of what the value used, in `dg:inputs` order: its
+    `inputs` in the order returned, then its `evidence` items in the order
+    returned. Refer to them as `$in[1]`, `$in[2]`, and so on.
+  - dgml writes the expression as returned. It does not evaluate it or check
+    it against `dg:inputs`.
+  - Return only inputs that resolve. An input dgml drops or re-points changes
+    `dg:inputs` and leaves the expression as it was.
+  - It is written only with `dg:method="calculated"`. A value with
+    `locations` is printed, and is written with neither.
 
 `usage` is the extractor's cost and token totals in the `usage.jsonl` keys
 (`cost_usd`, `prompt_tokens`, `completion_tokens`, `total_tokens`,
@@ -344,7 +356,8 @@ The output is validated before anything else touches it; a failure is
    tree, or roots set to `null`, is a legal "nothing found".
 3. Each leaf: `text` is a string; `value`, if present, a string; `method` one
    of `calculated`, `inferred`, `defaulted`; `inputs` a non-empty list of
-   non-empty strings; `evidence` a list of `{text, locations}`.
+   non-empty strings; `evidence` a list of `{text, locations}`; `calculation`,
+   if present, a non-empty string on a leaf whose `method` is `calculated`.
 4. Each location: `page_number` in `1..page_count`; `bounding_box` four
    integers with `left < right` and `top < bottom`, inside the page's pixel
    size when it is known.

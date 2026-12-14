@@ -893,6 +893,9 @@ its own text is printed), `inputs` (dotted paths of the values it used), and,
 when the page doesn't print it, `method`: `calculated`, `inferred`, or
 `defaulted` (no inputs). The XML carries the same as `dg:origin` (boxes only),
 `dg:inputs` (`#id; #id`, with the targets given `xml:id`s) and `dg:method`. A
+`calculated` value may also carry `calculation` (`dg:calculation`, DGML 0.72):
+the XPath 3.1 expression it was computed with. Only a custom extractor
+supplies it, and dgml writes it as returned without evaluating it. A
 value printed only in part, like a "3/1" period start whose year comes from
 the commencement date, keeps its boxes **and** names its `inputs`. A box whose
 words on the page's text layer don't read as its value moves to the nearest exact

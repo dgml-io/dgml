@@ -32,7 +32,9 @@ doesn't print it, say how it was produced — ``"method": "calculated" |
 
 ``locations`` serialize as ``dg:origin`` boxes, ``inputs`` as ``dg:inputs``
 (``"#id; #id"``), ``method`` as ``dg:method``, and an unprinted leaf always
-carries ``dg:value``. Each referenced element gets a stable ``xml:id`` derived
+carries ``dg:value``. A ``calculated`` leaf may also carry ``"calculation"``,
+the XPath 3.1 expression it was computed with (DGML 0.72), which serializes as
+``dg:calculation`` exactly as given. Each referenced element gets a stable ``xml:id`` derived
 from its path so the ``dg:inputs`` targets resolve within the file. The 0.7
 form (``dg:origin="computed"`` + ``dg:itemprop="computedFrom"``/``dg:href``)
 is never written, and is read as its 0.71 equivalent.
@@ -62,6 +64,7 @@ from typing import Any, NamedTuple
 from lxml import etree  # type: ignore[import-untyped]
 
 from .dg_refs import (
+    CALCULATION_ATTR,
     INPUTS_ATTR,
     METHOD_ATTR,
     METHODS,
@@ -1032,7 +1035,11 @@ def _set_unprinted_attrs(
     ``calculated``/``inferred`` require inputs: when none resolve, the method
     is dropped rather than letting the claim stand. (Extraction drops such a
     value before it gets here — see :func:`drop_unboxed_values` — so this only
-    guards direct callers.) ``defaulted`` never carries inputs."""
+    guards direct callers.) ``defaulted`` never carries inputs.
+
+    A leaf's ``calculation`` is written as ``dg:calculation`` (DGML 0.72),
+    exactly as given, only when ``dg:method="calculated"`` is written: the
+    attribute is not allowed without it."""
 
     text_str = el.text or ""
     raw_value = value.get("value")
@@ -1073,6 +1080,14 @@ def _set_unprinted_attrs(
         el.set(INPUTS_ATTR, format_refs(inputs))
     if method == ValueMethod.DEFAULTED or (method in METHODS and inputs):
         el.set(METHOD_ATTR, method)
+    calculation = value.get("calculation")
+    if (
+        method == ValueMethod.CALCULATED
+        and inputs
+        and isinstance(calculation, str)
+        and calculation.strip()
+    ):
+        el.set(CALCULATION_ATTR, calculation)
 
 
 def _add_field(
@@ -1447,6 +1462,9 @@ def _leaf_value(
             acc.with_inputs.append(leaf)
     if method is not None:
         leaf["method"] = str(method)
+    calculation = el.get(CALCULATION_ATTR)
+    if calculation:
+        leaf["calculation"] = calculation
     return leaf
 
 
@@ -1543,9 +1561,10 @@ def dgml_xml_to_values(xml: str | bytes, *, vocab: Vocabulary | None = None) -> 
     """Project a core DGML file's ``dg:extraction`` element to values-shape JSON.
 
     ``{tag: {text, value?, locations, inputs?}}`` for printed leaves (in full,
-    or in part with ``inputs``), ``{text, value?, inputs?, method}`` for
-    unprinted ones (``dg:inputs`` mapped back to dotted paths where they
-    resolve in-file; cross-file or unknown targets stay raw; a 0.7
+    or in part with ``inputs``), ``{text, value?, inputs?, method,
+    calculation?}`` for unprinted ones (``dg:inputs`` mapped back to dotted
+    paths where they resolve in-file; cross-file or unknown targets stay raw;
+    ``dg:calculation`` as written; a 0.7
     ``dg:origin="computed"`` element reads as its 0.71 equivalent),
     nested dicts for containers, lists for collections. When *vocab* is given,
     the schema classifies each element (so a single-item collection stays a

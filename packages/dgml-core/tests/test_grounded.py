@@ -3156,6 +3156,41 @@ def test_extract_values_calculated_field_end_to_end(workspace: Workspace) -> Non
     }
 
 
+def test_extract_values_never_writes_a_calculation_the_model_added(workspace: Workspace) -> None:
+    """The values tool schema has no ``calculation`` key. One the model
+    returns anyway is removed: only a custom extractor supplies
+    ``dg:calculation``."""
+    fid = "f1aaaaaaaaaa"
+    _seed_file(workspace, fid)
+    _seed_page_text(workspace, fid, page=1)  # "Hello", "world"
+    store = DocSetStore(workspace)
+    ds = store.create(name="Test")
+    store.set_schema(ds.id, _COMPUTED_RNC)
+    store.add_file(ds.id, fid)
+
+    phase1_values = {
+        "title": {"text": "Hello world", "locations": [{"page_number": 1}]},
+        "word_count": {
+            "text": "2",
+            "value": "2",
+            "inputs": ["title"],
+            "method": "calculated",
+            "calculation": "count(tokenize($in[1]))",
+        },
+    }
+    config = GroundedConfig(schema_model=DEFAULT_SCHEMA_MODEL, values_model=DEFAULT_VALUES_MODEL)
+    with patch(
+        "litellm.completion",
+        return_value=_tool_call_response("submit_values", {"values": phase1_values}),
+    ):
+        result = extract_values(workspace, ds.id, fid, config=config)
+
+    assert "calculation" not in result.values["word_count"]
+    xml = workspace.blobs.get_blob(result.xml_key).decode("utf-8")
+    assert 'dg:inputs="#title" dg:method="calculated"' in xml
+    assert "dg:calculation" not in xml
+
+
 def test_extract_values_counts_dropped_inputs_in_stats(workspace: Workspace) -> None:
     """An unprinted leaf whose inputs reference values that were never
     extracted still lands in the XML, but the unresolvable entries are

@@ -1588,8 +1588,8 @@ Accepted JSON dialects (all convert to the same RNC):
   system): a root `$ref`, local `$defs`/`definitions` `$ref`s (sibling
   annotation keys merge over the target), `title` as the DGML element name,
   and leaves recognized *structurally* — an object whose properties are a
-  subset of `{text, value, locations, inputs, evidence, method}` (or the 0.7
-  `derived_from`/`computed`) with `text` present is a leaf, its `value`
+  subset of `{text, value, locations, inputs, evidence, method, calculation}`
+  (or the 0.7 `derived_from`/`computed`) with `text` present is a leaf, its `value`
   subschema mapped to the field type (`enum` list → value enumeration;
   `format: date` / `type: integer` / `boolean` / `number` / a plain-decimal
   `pattern` → the XSD datatype).
@@ -1812,14 +1812,15 @@ the same reads from `dgml_core.get_extracted_values` and `dgml_core.read_dgml`.
 
 #### Value provenance (DGML 0.71)
 
-Every leaf says where its value came from, with up to three keys that mirror
-three XML attributes:
+Every leaf says where its value came from, with keys that mirror XML
+attributes:
 
 | JSON | XML | Question it answers |
 | --- | --- | --- |
 | `locations` | `dg:origin` | Where is the element's own text printed? (boxes only) |
 | `inputs` (+ `evidence`) | `dg:inputs` | Which elements did the value use? |
 | `method` | `dg:method` | How was a value the page doesn't print produced? `calculated`, `inferred` or `defaulted` |
+| `calculation` | `dg:calculation` | With which XPath 3.1 expression was a `calculated` value computed from its inputs? Optional (DGML 0.72) |
 
 That gives four cases:
 
@@ -1939,6 +1940,38 @@ Every element an input names gets a matching `xml:id`. An `evidence` item
 becomes an anonymous `dg:chunk` (its boxes and printed text) just ahead of the
 field that uses it. `dg:itemprop`/`dg:href` are semantic links only and never
 carry provenance.
+
+**`calculation` (DGML 0.72).** A `calculated` value may state the XPath 3.1
+expression it was computed with. `$in` is the sequence of its inputs, in
+`dg:inputs` order:
+
+```json
+{
+  "InvoiceTotal": {
+    "text": "$349.85",
+    "value": "349.85",
+    "method": "calculated",
+    "inputs": ["LineItems[0].Amount", "LineItems[1].Amount"],
+    "calculation": "sum($in)"
+  }
+}
+```
+
+```xml
+<docset:InvoiceTotal xsi:type="decimal" dg:value="349.85"
+    dg:inputs="#line-items-0-amount; #line-items-1-amount"
+    dg:method="calculated" dg:calculation="sum($in)">$349.85</docset:InvoiceTotal>
+```
+
+- `get-values` returns `calculation` on every leaf whose element carries
+  `dg:calculation`. The key is optional and new in the JSON output; a leaf
+  without the attribute is unchanged.
+- Extraction writes `dg:calculation` only when a
+  [custom extractor](custom-extractors.md) returns the key. dgml's own
+  pipeline never produces one.
+- It is written only on an element that carries `dg:method="calculated"`.
+- dgml writes the expression as returned. It does not evaluate it or check it
+  against `dg:inputs`.
 
 **Reading 0.7 files.** DGML 0.7 wrote an unprinted value as
 `dg:origin="computed"` plus `dg:itemprop="computedFrom"`/`dg:href`. Those

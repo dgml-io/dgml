@@ -27,6 +27,10 @@ Provenance in 0.71 is three attributes, each answering one question:
 * ``dg:method`` — how a value the page doesn't print was produced
   (``calculated``, ``inferred`` or ``defaulted``).
 
+DGML 0.72 adds ``dg:calculation``: the XPath 3.1 expression a ``calculated``
+value was computed with from its ``dg:inputs``. It is carried as written and
+never evaluated here.
+
 :func:`effective_inputs` and :func:`effective_method` apply the reading rules
 in one place, including the 0.7 fallback: an element with
 ``dg:origin="computed"`` ignores that origin and reads its ``dg:href``
@@ -49,6 +53,7 @@ DG_NS = "http://dgml.io/ns/dg#"
 ORIGIN_ATTR = f"{{{DG_NS}}}origin"
 INPUTS_ATTR = f"{{{DG_NS}}}inputs"
 METHOD_ATTR = f"{{{DG_NS}}}method"
+CALCULATION_ATTR = f"{{{DG_NS}}}calculation"
 HREF_ATTR = f"{{{DG_NS}}}href"
 VALUE_ATTR = f"{{{DG_NS}}}value"
 

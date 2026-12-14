@@ -74,7 +74,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 from .concurrency import map_concurrent
 from .config import load_merged_config
 from .default_config import Provider
-from .dg_refs import METHODS
+from .dg_refs import METHODS, ValueMethod
 from .errors import (
     DgmlError,
     ExtractorConfigInvalid,
@@ -111,7 +111,9 @@ UNIVERSAL_EXTRACTOR_FIELDS = frozenset({"provider", "fallback", "max_concurrency
 _MAX_REPORTED_PROBLEMS = 10
 
 #: The keys a leaf may carry (the ``extracted_value`` shape).
-_LEAF_KEYS = frozenset({"text", "value", "locations", "inputs", "evidence", "method"})
+_LEAF_KEYS = frozenset(
+    {"text", "value", "locations", "inputs", "evidence", "method", "calculation"}
+)
 
 
 @dataclass(frozen=True)
@@ -577,8 +579,9 @@ def validate_extractor_output(
     (:func:`output_values`), a JSON-serializable dict; the tree follows the
     vocabulary strictly
     (:func:`vocabulary_problems`); every leaf has a ``text`` string and only
-    the leaf keys, with ``value`` a string, ``method`` one of the three, and
-    ``inputs`` a non-empty list of non-empty strings; every location is a dict
+    the leaf keys, with ``value`` a string, ``method`` one of the three,
+    ``inputs`` a non-empty list of non-empty strings, and ``calculation`` a
+    non-empty string on a leaf whose ``method`` is ``calculated``; every location is a dict
     with ``page_number`` in ``1..page_count`` and a ``bounding_box`` of four
     ints, ``left < right``, ``top < bottom``, inside the page's pixel size when
     *page_size* knows it. ``usage`` and ``stats`` are not checked here: they
@@ -765,6 +768,14 @@ def _leaf_problems(
                 or not all(isinstance(r, str) and r.strip() for r in inputs)
             ):
                 problems.append(f"{where}.inputs: must be a non-empty list of non-empty strings")
+        if "calculation" in leaf:
+            calculation = leaf["calculation"]
+            if not isinstance(calculation, str) or not calculation.strip():
+                problems.append(f"{where}.calculation: must be a non-empty string")
+            elif leaf.get("method") != ValueMethod.CALCULATED:
+                problems.append(
+                    f'{where}.calculation: needs method "{ValueMethod.CALCULATED}" on the leaf'
+                )
         if "locations" in leaf:
             check_locations(leaf["locations"], path + ("locations",))
         if "evidence" in leaf:
