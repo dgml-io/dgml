@@ -78,6 +78,15 @@ class ValueMethod(StrEnum):
 #: value, hashable or not.
 METHODS: tuple[ValueMethod, ...] = tuple(ValueMethod)
 
+#: A leaf key of dgml's own, not part of the values shape: the ``dg:inputs`` an
+#: extractor's XML gave a value that carries ``dg:calculation``, as a list of
+#: ``{"id": <xml:id>, "evidence": <bool>}`` in the order written (``evidence``
+#: true for a ``dg:chunk``). The expression counts on that order (``$in[n]``)
+#: and on those ids (``$<xml:id>``), so the writer keeps both while every input
+#: is still there. Set by ``root_to_values(keep_supplied_inputs=True)``, held
+#: in the batch job's record, and removed before the values are returned.
+SUPPLIED_INPUTS_KEY = "supplied_inputs"
+
 # The 0.7 reserved ``dg:origin`` value for a value the page doesn't print.
 # Retired in 0.71: never written, only recognized when reading old files.
 LEGACY_ORIGIN_COMPUTED = "computed"

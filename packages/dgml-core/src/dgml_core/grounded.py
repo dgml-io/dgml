@@ -100,6 +100,7 @@ from .extraction_schema import (
 from .extraction_xml import (
     check_derivations,
     check_invariants,
+    clear_supplied_inputs,
     count_dropped_inputs,
     count_unnormalized_enum_values,
     drop_unboxed_values,
@@ -2157,6 +2158,9 @@ class _FileExtraction:
             mode = "extraction"
             doc = standalone_extraction_doc(final_values, vocab=self.vocab)
         workspace.blobs.put_blob(xml_key, doc.encode("utf-8"))
+        # The writer's own key (the dg:inputs an XML output supplied) is not
+        # part of the values returned, which read as the file reads back.
+        clear_supplied_inputs(final_values)
         self.outcome = UsageOutcome.OK
         # The values are already stored: telemetry failing to build must not
         # turn this into a failed extraction.

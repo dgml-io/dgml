@@ -16,20 +16,23 @@ import re
 from typing import Any
 
 import pytest
-from dgml_core.dg_refs import ValueMethod
+from dgml_core.dg_refs import SUPPLIED_INPUTS_KEY, ValueMethod
 from dgml_core.extraction_schema import Tag, Vocabulary, json_schema_to_rnc, parse_rnc
 from dgml_core.extraction_xml import (
     carry_extraction_over,
+    clear_supplied_inputs,
     count_dropped_inputs,
     dgml_xml_to_values,
     drop_unboxed_values,
     embed_extraction_into,
     has_extraction,
     provenance_issues,
+    root_to_values,
     standalone_extraction_doc,
     unboxed_value_paths,
     verify_input_citations,
 )
+from lxml import etree  # type: ignore[import-untyped]
 
 _SCHEMA = {
     "definitions": {"grounded_field": {"type": "object"}},
@@ -516,6 +519,239 @@ def test_calculation_is_written_only_with_the_calculated_method() -> None:
     dangling = xml_with({"inputs": ["Invoice.Bogus"]})
     assert "dg:method" not in dangling and "dg:calculation" not in dangling
     assert "dg:calculation" not in xml_with({"calculation": "  "})
+
+
+# ── the dg:inputs an extractor's XML supplied (order and xml:ids) ────────────
+
+_TOTAL_RNC = """\
+namespace dg = "http://dgml.io/ns/dg#"
+namespace docset = "http://www.dgml.io/acme/invoices#"
+
+start =
+  element dg:chunk {
+    (text | Qty | Price | Total | Tax)*
+  }
+
+Qty =
+  element docset:Qty {
+    xsd:integer
+  }
+
+Price =
+  element docset:Price {
+    xsd:integer
+  }
+
+Total =
+  element docset:Total {
+    xsd:integer
+  }
+
+Tax =
+  element docset:Tax {
+    xsd:integer
+  }
+"""
+
+#: A total whose ``dg:inputs`` names an evidence chunk before its two fields,
+#: with ids that are not the ones dgml derives from the paths.
+_SUPPLIED_XML = (
+    '<dg:chunk xmlns:dg="http://dgml.io/ns/dg#" '
+    'xmlns:docset="http://www.dgml.io/acme/invoices#"><dg:extraction>'
+    '<docset:Qty xml:id="q1" dg:value="3" dg:origin="1 1 1 2 2">3</docset:Qty>'
+    '<docset:Price xml:id="p1" dg:value="2" dg:origin="1 3 1 4 2">2</docset:Price>'
+    '<dg:chunk xml:id="n1" dg:origin="1 5 1 6 2">10</dg:chunk>'
+    '<docset:Total dg:value="16" dg:inputs="#n1; #q1; #p1" dg:method="calculated" '
+    'dg:calculation="$in[1] + $q1 * $p1">16</docset:Total>'
+    "</dg:extraction></dg:chunk>"
+)
+_SUPPLIED = [
+    {"id": "n1", "evidence": True},
+    {"id": "q1", "evidence": False},
+    {"id": "p1", "evidence": False},
+]
+
+
+def _supplied_tree(xml: str = _SUPPLIED_XML) -> dict[str, Any]:
+    """*xml* as the tree of an extractor's XML output."""
+    return root_to_values(
+        etree.fromstring(xml), vocab=parse_rnc(_TOTAL_RNC), keep_supplied_inputs=True
+    )
+
+
+def _total_line(xml: str) -> str:
+    return next(line.strip() for line in xml.splitlines() if "<docset:Total" in line)
+
+
+def test_supplied_inputs_are_kept_only_when_asked_and_only_with_a_calculation() -> None:
+    """The key is the writer's: a file read (``dgml_xml_to_values``) never
+    returns it. It is set on a leaf with ``dg:calculation`` whose every
+    reference names something in the file."""
+    vocab = parse_rnc(_TOTAL_RNC)
+    assert SUPPLIED_INPUTS_KEY not in dgml_xml_to_values(_SUPPLIED_XML, vocab=vocab)["Total"]
+
+    total = _supplied_tree()["Total"]
+    assert total[SUPPLIED_INPUTS_KEY] == _SUPPLIED
+    assert total["inputs"] == ["Qty", "Price"]
+    assert [item["text"] for item in total["evidence"]] == ["10"]
+
+    no_expression = _SUPPLIED_XML.replace(' dg:calculation="$in[1] + $q1 * $p1"', "")
+    assert SUPPLIED_INPUTS_KEY not in _supplied_tree(no_expression)["Total"]
+    # A reference to nothing in the file is not written back, so no list is kept.
+    dangling = _SUPPLIED_XML.replace("#n1; #q1; #p1", "#n1; #q1; #gone")
+    assert SUPPLIED_INPUTS_KEY not in _supplied_tree(dangling)["Total"]
+
+
+def test_a_kept_list_writes_the_supplied_order_and_ids() -> None:
+    """An expression counts on the order of ``dg:inputs`` (``$in[n]``) and on
+    the ids of its inputs (``$<xml:id>``), so both are written as supplied."""
+    vocab = parse_rnc(_TOTAL_RNC)
+    tree = _supplied_tree()
+    xml = standalone_extraction_doc(tree, vocab=vocab)
+    assert (
+        'dg:inputs="#n1; #q1; #p1" dg:method="calculated" dg:calculation="$in[1] + $q1 * $p1"'
+    ) in _total_line(xml)
+    assert '<docset:Qty xml:id="q1"' in xml and '<docset:Price xml:id="p1"' in xml
+    assert '<dg:chunk xml:id="n1" dg:origin="1 5 1 6 2">10</dg:chunk>' in xml
+    assert provenance_issues(xml) == []
+
+    # The file reads back as the tree without the writer's key.
+    clear_supplied_inputs(tree)
+    assert SUPPLIED_INPUTS_KEY not in tree["Total"]
+    assert dgml_xml_to_values(xml, vocab=vocab) == tree
+    # Without the key (the values form) dgml writes fields, then chunks, with its ids.
+    assert 'dg:inputs="#qty; #price; #total--in-0"' in _total_line(
+        standalone_extraction_doc(tree, vocab=vocab)
+    )
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda total: total["inputs"].pop(),  # an input dgml dropped
+        lambda total: total["inputs"].__setitem__(1, "Gone"),  # one that no longer resolves
+        lambda total: total["evidence"][0].__setitem__("locations", []),  # a chunk lost its box
+        lambda total: total[SUPPLIED_INPUTS_KEY].pop(),  # a list that names fewer
+        lambda total: total[SUPPLIED_INPUTS_KEY].__setitem__(0, {"id": "n1"}),  # malformed
+        lambda total: total.__setitem__(SUPPLIED_INPUTS_KEY, "n1"),
+    ],
+)
+def test_a_supplied_list_is_not_kept_once_it_no_longer_matches_the_inputs(change: Any) -> None:
+    """With an input gone the expression is stale whatever dgml writes, and
+    the entries no longer line up with what is left: dgml writes its own
+    order and ids, as for a leaf with no list."""
+    vocab = parse_rnc(_TOTAL_RNC)
+    tree = _supplied_tree()
+    change(tree["Total"])
+    with_list = standalone_extraction_doc(tree, vocab=vocab)
+    clear_supplied_inputs(tree)
+    assert with_list == standalone_extraction_doc(tree, vocab=vocab)
+    assert "q1" not in with_list.replace("$q1", "") and 'xml:id="qty"' in with_list
+
+
+def test_a_supplied_list_is_not_kept_when_the_calculation_is_not_written() -> None:
+    vocab = parse_rnc(_TOTAL_RNC)
+    tree = _supplied_tree()
+    tree["Total"]["method"] = "inferred"
+    xml = standalone_extraction_doc(tree, vocab=vocab)
+    assert 'dg:inputs="#qty; #price; #total--in-0" dg:method="inferred"' in _total_line(xml)
+    assert "dg:calculation" not in xml
+
+
+def test_a_supplied_id_is_not_kept_where_it_would_repeat_or_is_not_a_name() -> None:
+    """Every ``xml:id`` in the file stays unique and referenceable. An input
+    whose supplied id cannot be written gets dgml's; the others keep theirs."""
+    vocab = parse_rnc(_TOTAL_RNC)
+
+    def written(qty_id: str, price_id: str = "p1") -> str:
+        """The total written with those supplied ids for Qty and Price."""
+        tree = _supplied_tree()
+        supplied = tree["Total"][SUPPLIED_INPUTS_KEY]
+        supplied[1]["id"], supplied[2]["id"] = qty_id, price_id
+        xml = standalone_extraction_doc(tree, vocab=vocab)
+        assert provenance_issues(xml) == []
+        return _total_line(xml)
+
+    # Not an NCName: it could be neither a reference nor a variable name.
+    assert 'dg:inputs="#n1; #qty; #p1"' in written("1 q")
+    # One id supplied for two inputs: the first keeps it.
+    assert 'dg:inputs="#n1; #q1; #price"' in written("q1", "q1")
+    # Each other's dgml id: still unique, so both are kept.
+    assert 'dg:inputs="#n1; #price; #qty"' in written("price", "qty")
+
+
+def test_a_kept_supplied_id_is_never_given_to_another_element() -> None:
+    """Where dgml's own id for an element is a supplied id that is kept,
+    dgml's is the one that changes: ``$tax`` in the expression must go on
+    naming the input it was written for."""
+    vocab = parse_rnc(_TOTAL_RNC)
+    tree = _supplied_tree()
+    # Qty was supplied as "tax", and names a printed Tax, whose own id is "tax".
+    tree["Total"][SUPPLIED_INPUTS_KEY][1]["id"] = "tax"
+    tree["Tax"] = {"text": "1", "locations": tree["Price"]["locations"]}
+    tree["Qty"]["inputs"] = ["Tax"]
+    xml = standalone_extraction_doc(tree, vocab=vocab)
+    assert 'dg:inputs="#n1; #tax; #p1"' in _total_line(xml)
+    assert '<docset:Qty xml:id="tax"' in xml and 'dg:inputs="#tax--2"' in xml
+    assert '<docset:Tax xml:id="tax--2"' in xml
+    assert provenance_issues(xml) == []
+
+    # The suffix steps past an id that is itself in use.
+    tree["Total"][SUPPLIED_INPUTS_KEY][2]["id"] = "tax--2"
+    xml = standalone_extraction_doc(tree, vocab=vocab)
+    assert 'dg:inputs="#n1; #tax; #tax--2"' in _total_line(xml)
+    assert '<docset:Tax xml:id="tax--3"' in xml
+    assert provenance_issues(xml) == []
+
+
+def test_an_input_that_loses_its_id_does_not_take_another_inputs() -> None:
+    """full-extraction: the tree holds Price's supplied id, so Price gets
+    dgml's, "price". Qty was supplied as "price" and keeps it: ``$price``
+    still names Qty, and Price is written under a suffixed id."""
+    vocab = parse_rnc(_TOTAL_RNC)
+    tree = _supplied_tree()
+    tree["Total"][SUPPLIED_INPUTS_KEY][1]["id"] = "price"
+    core = (
+        '<dg:chunk xmlns:dg="http://dgml.io/ns/dg#" '
+        'xmlns:docset="http://www.dgml.io/acme/invoices#">'
+        '<docset:Body xml:id="p1">the document tree</docset:Body></dg:chunk>'
+    )
+    xml = embed_extraction_into(core, tree, vocab=vocab)
+    assert 'dg:inputs="#n1; #price; #price--2"' in _total_line(xml)
+    qty, price = (
+        next(line for line in xml.splitlines() if f"<docset:{name}" in line)
+        for name in ("Qty", "Price")
+    )
+    assert 'xml:id="price"' in qty and 'xml:id="price--2"' in price
+    assert xml.count('xml:id="p1"') == 1
+
+
+def test_a_chunk_two_values_name_keeps_its_id_for_the_first_only() -> None:
+    """Evidence is held per value, so a chunk two values name is written once
+    for each. An id is unique in the file, so the second copy gets dgml's."""
+    tax = (
+        '<docset:Tax dg:value="1" dg:inputs="#n1" dg:method="calculated" '
+        'dg:calculation="$in[1] div 10">1</docset:Tax>'
+    )
+    tree = _supplied_tree(_SUPPLIED_XML.replace("</dg:extraction>", tax + "</dg:extraction>"))
+    xml = standalone_extraction_doc(tree, vocab=parse_rnc(_TOTAL_RNC))
+    assert 'dg:inputs="#n1; #q1; #p1"' in _total_line(xml)
+    assert xml.count('xml:id="n1"') == 1
+    assert '<dg:chunk xml:id="tax--in-0"' in xml and 'dg:inputs="#tax--in-0"' in xml
+    assert provenance_issues(xml) == []
+
+
+def test_a_supplied_id_the_document_tree_holds_is_not_kept() -> None:
+    """full-extraction: the generated tree's ids are taken already."""
+    vocab = parse_rnc(_TOTAL_RNC)
+    core = (
+        '<dg:chunk xmlns:dg="http://dgml.io/ns/dg#" '
+        'xmlns:docset="http://www.dgml.io/acme/invoices#">'
+        '<docset:Body xml:id="q1">the document tree</docset:Body></dg:chunk>'
+    )
+    xml = embed_extraction_into(core, _supplied_tree(), vocab=vocab)
+    assert 'dg:inputs="#n1; #qty; #p1"' in _total_line(xml)
+    assert xml.count('xml:id="q1"') == 1 and xml.count('xml:id="qty"') == 1
 
 
 def test_dangling_inputs_dropped() -> None:

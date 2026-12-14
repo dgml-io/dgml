@@ -74,7 +74,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 from .concurrency import map_concurrent
 from .config import load_merged_config
 from .default_config import Provider
-from .dg_refs import METHODS, ValueMethod
+from .dg_refs import METHODS, SUPPLIED_INPUTS_KEY, ValueMethod
 from .errors import (
     DgmlError,
     ExtractorConfigInvalid,
@@ -579,7 +579,8 @@ def validate_extractor_output(
     (:func:`output_values`), a JSON-serializable dict; the tree follows the
     vocabulary strictly
     (:func:`vocabulary_problems`); every leaf has a ``text`` string and only
-    the leaf keys, with ``value`` a string, ``method`` one of the three,
+    the leaf keys (and dgml's own ``SUPPLIED_INPUTS_KEY``, which the tree of an
+    XML output carries), with ``value`` a string, ``method`` one of the three,
     ``inputs`` a non-empty list of non-empty strings, and ``calculation`` a
     non-empty string on a leaf whose ``method`` is ``calculated``; every location is a dict
     with ``page_number`` in ``1..page_count`` and a ``bounding_box`` of four
@@ -633,7 +634,9 @@ def output_values(output: Any, *, vocab: Vocabulary) -> dict[str, Any]:
     if root.tag != EXTRACTION_TAG and all(c.tag != EXTRACTION_TAG for c in root):
         raise ExtractorOutputInvalid("ExtractorOutput.xml has no dg:extraction element")
     problems: list[str] = []
-    tree = root_to_values(root, vocab=vocab, problems=problems)
+    # dgml writes this tree back as XML, so a value with dg:calculation keeps
+    # the dg:inputs order and the xml:ids its expression was written against.
+    tree = root_to_values(root, vocab=vocab, problems=problems, keep_supplied_inputs=True)
     if problems:
         raise _problems_error(problems)
     return tree
@@ -752,8 +755,23 @@ def _leaf_problems(
     def check_leaf(leaf: dict[str, Any], path: LeafPath) -> None:
         where = path_to_str(path)
         for key in leaf:
-            if key not in _LEAF_KEYS:
+            if key not in _LEAF_KEYS and key != SUPPLIED_INPUTS_KEY:
                 problems.append(f"{where}.{key}: unknown leaf key")
+        # dgml's own key, on the tree of an XML output and in a job's record
+        # of one. Only its shape is checked: the writer ignores a list that
+        # does not match the leaf's inputs.
+        if SUPPLIED_INPUTS_KEY in leaf:
+            supplied = leaf[SUPPLIED_INPUTS_KEY]
+            if not isinstance(supplied, list) or not all(
+                isinstance(ref, dict)
+                and set(ref) == {"id", "evidence"}
+                and isinstance(ref["id"], str)
+                and isinstance(ref["evidence"], bool)
+                for ref in supplied
+            ):
+                problems.append(
+                    f"{where}.{SUPPLIED_INPUTS_KEY}: must be a list of {{id, evidence}}"
+                )
         if not isinstance(leaf.get("text"), str):
             problems.append(f"{where}.text: must be a string")
         if "value" in leaf and not isinstance(leaf["value"], str):

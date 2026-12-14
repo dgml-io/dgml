@@ -40,6 +40,7 @@ from dgml_core.batch.jobs import (
 )
 from dgml_core.configuration import Configuration, Identity, Model, Models, ProviderSpec, Storage
 from dgml_core.configuration import Extractor as ExtractorSection
+from dgml_core.dg_refs import SUPPLIED_INPUTS_KEY
 from dgml_core.docsets import DocSetStore
 from dgml_core.errors import (
     AuthError,
@@ -998,6 +999,16 @@ def test_validate_accepts_a_good_tree_and_nothing_found() -> None:
             lambda t: t["Contract"]["VendorName"].__setitem__("calculation", "$in[1]"),
             'VendorName.calculation: needs method "calculated"',
         ),
+        (
+            lambda t: t["Contract"]["VendorName"].__setitem__(SUPPLIED_INPUTS_KEY, [{"id": "a"}]),
+            "VendorName.supplied_inputs: must be a list of {id, evidence}",
+        ),
+        (
+            lambda t: t["Contract"]["VendorName"].__setitem__(
+                SUPPLIED_INPUTS_KEY, [{"id": 1, "evidence": False}]
+            ),
+            "VendorName.supplied_inputs: must be a list of {id, evidence}",
+        ),
         (lambda t: t["Contract"]["VendorName"].__setitem__("locations", "x"), ".locations: must"),
         (
             lambda t: t["Contract"]["VendorName"]["locations"].append(3),
@@ -1584,6 +1595,77 @@ def test_a_calculation_is_not_changed_when_dgml_drops_an_input(
     xml = workspace.blobs.get_blob(result.xml_key).decode("utf-8")
     assert f'dg:inputs="#title" dg:method="calculated" dg:calculation="{expression}"' in xml
     assert result.stats["matching"]["dropped_inputs"] == 1
+
+
+#: A calculated word count as an extractor's XML: an evidence chunk listed
+#: ahead of the field, ids that are not dgml's, and an expression that counts
+#: on both (``$in[1]`` is the chunk, ``$t1`` the title).
+_SUPPLIED_INPUTS = (
+    'dg:inputs="#c1; #t1" dg:method="calculated" dg:calculation="count(($in[1], $t1))"'
+)
+_SUPPLIED_XML = dgml_doc(
+    '<docset:title xml:id="t1" dg:origin="1 100 210 290 242">Hello world</docset:title>'
+    '<dg:chunk xml:id="c1" dg:origin="1 100 210 290 242">Hello world</dg:chunk>'
+    f'<docset:word_count dg:value="2" {_SUPPLIED_INPUTS}>2</docset:word_count>'
+)
+
+
+def test_an_xml_outputs_calculation_keeps_the_inputs_it_was_written_against(
+    workspace: Workspace, fake: str
+) -> None:
+    """dgml writes its own XML from the converted tree. For a value with
+    ``dg:calculation`` it keeps the ``dg:inputs`` order and the ``xml:id``\\s
+    the extractor's XML had, so the expression still means what it did."""
+    fid = "f1aaaaaaaaaa"
+    ds_id = _seed(workspace, fid)
+    DocSetStore(workspace).set_schema(ds_id, _COMPUTED_RNC)
+    FakeExtractor.outputs[fid] = ExtractorOutput(xml=_SUPPLIED_XML)
+    with patch("litellm.completion", side_effect=AssertionError("no model call expected")):
+        result = extract_values(workspace, ds_id, fid, config=_config(fake))
+
+    xml = workspace.blobs.get_blob(result.xml_key).decode("utf-8")
+    assert _SUPPLIED_INPUTS in xml
+    assert '<docset:title xml:id="t1"' in xml and '<dg:chunk xml:id="c1"' in xml
+    # The values returned are the file's: the writer's key is not among them.
+    word_count = result.values["word_count"]
+    assert SUPPLIED_INPUTS_KEY not in word_count
+    assert (word_count["inputs"], len(word_count["evidence"])) == (["title"], 1)
+    vocab = parse_rnc(DocSetStore(workspace).get_schema(ds_id))
+    assert dgml_xml_to_values(xml, vocab=vocab) == result.values
+
+
+def test_a_job_record_keeps_an_xml_outputs_supplied_inputs_for_the_replay(
+    workspace: Workspace, fake: str
+) -> None:
+    """A record holds the converted tree, never the XML, so the tree carries
+    what the writer needs: a resumed job writes the file the first run wrote."""
+    fid = "f1aaaaaaaaaa"
+    ds_id = _seed(workspace, fid)
+    DocSetStore(workspace).set_schema(ds_id, _COMPUTED_RNC)
+    FakeExtractor.outputs[fid] = ExtractorOutput(xml=_SUPPLIED_XML)
+    config = dataclasses.replace(
+        _config(fake, fallback=False), values_model="nobatchprovider/some-model"
+    )
+
+    def written() -> str:
+        result = extract_values(workspace, ds_id, fid, config=config)
+        return workspace.blobs.get_blob(result.xml_key).decode("utf-8")
+
+    session = start_session(workspace, command="x", argv=["x"], job_id=None, wait=True)
+    first = written()
+    session.persist()
+    recorded = session.recorded_input(f"extractor/{ds_id}/{fid}.json")
+    assert recorded is not None
+    assert json.loads(recorded)["values"]["word_count"][SUPPLIED_INPUTS_KEY] == [
+        {"id": "c1", "evidence": True},
+        {"id": "t1", "evidence": False},
+    ]
+    session.close(BatchPending(session.job_id, submitted_batches=0, requests_in_flight=0))
+
+    resumed = start_session(workspace, command="x", argv=["x"], job_id=session.job_id, wait=True)
+    assert written() == first and _SUPPLIED_INPUTS in first
+    resumed.close(None)
+    assert FakeExtractor.calls == [fid]  # the resume replayed the record
 
 
 def test_telemetry_is_merged_and_carried(workspace: Workspace, fake: str) -> None:

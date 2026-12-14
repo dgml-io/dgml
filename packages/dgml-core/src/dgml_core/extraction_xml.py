@@ -35,7 +35,9 @@ doesn't print it, say how it was produced — ``"method": "calculated" |
 carries ``dg:value``. A ``calculated`` leaf may also carry ``"calculation"``,
 the XPath 3.1 expression it was computed with (DGML 0.72), which serializes as
 ``dg:calculation`` exactly as given. Each referenced element gets a stable ``xml:id`` derived
-from its path so the ``dg:inputs`` targets resolve within the file. The 0.7
+from its path so the ``dg:inputs`` targets resolve within the file. (The tree
+of an extractor's XML output instead keeps the ``dg:inputs`` order and the ids
+that XML had, for a leaf with ``calculation``: see ``SUPPLIED_INPUTS_KEY``.) The 0.7
 form (``dg:origin="computed"`` + ``dg:itemprop="computedFrom"``/``dg:href``)
 is never written, and is read as its 0.71 equivalent.
 
@@ -57,9 +59,11 @@ a caller asks for ``--format json``.
 from __future__ import annotations
 
 import re
+from collections.abc import Collection, Sequence
+from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from enum import StrEnum
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, TypeVar
 
 from lxml import etree  # type: ignore[import-untyped]
 
@@ -69,6 +73,7 @@ from .dg_refs import (
     METHOD_ATTR,
     METHODS,
     ORIGIN_ATTR,
+    SUPPLIED_INPUTS_KEY,
     ValueMethod,
     effective_inputs,
     effective_method,
@@ -164,20 +169,172 @@ def _id_for_path(path: LeafPath) -> str:
     return ncname
 
 
-def _collect_ref_ids(values: dict[str, Any]) -> dict[LeafPath, str]:
+class _SuppliedRef(NamedTuple):
+    """One entry of a leaf's ``SUPPLIED_INPUTS_KEY``."""
+
+    xml_id: str
+    evidence: bool
+
+
+@dataclass(frozen=True)
+class _RefIds:
+    """The ``xml:id``\\s one write assigns. ``elements`` has one for every
+    path some leaf names as an input. ``chunks`` has one for every evidence
+    chunk, by ``(leaf path, n)`` for the leaf's n-th boxed item."""
+
+    elements: dict[LeafPath, str] = field(default_factory=dict)
+    chunks: dict[tuple[LeafPath, int], str] = field(default_factory=dict)
+
+
+# What gets an id: ``(path, None)`` for the element at a path, ``(leaf path,
+# n)`` for the chunk of that leaf's n-th boxed evidence item.
+_IdTarget = tuple[LeafPath, int | None]
+
+# A supplied id dgml writes back: letters, digits, ``_``, ``-`` and ``.``, not
+# starting with a digit, ``-`` or ``.``. That is an NCName, so it is a valid
+# ``dg:inputs`` reference and a valid variable name.
+_SUPPLIED_ID_RE = re.compile(r"[^\W\d][\w.\-]*")
+
+_T = TypeVar("_T")
+
+
+def _generated_id(target: _IdTarget) -> str:
+    """The id dgml gives *target* when it keeps no supplied one."""
+    path, n = target
+    base = _id_for_path(path)
+    return base if n is None else f"{base}--in-{n}"
+
+
+def _writes_calculation(value: dict[str, Any]) -> bool:
+    """True for a leaf whose ``calculation`` is written as ``dg:calculation``
+    (when its inputs resolve): unprinted, ``calculated``, and a non-blank
+    string."""
+    calculation = value.get("calculation")
+    return (
+        is_unprinted_leaf(value)
+        and value.get("method") == ValueMethod.CALCULATED
+        and isinstance(calculation, str)
+        and bool(calculation.strip())
+    )
+
+
+def _boxed_evidence(value: dict[str, Any]) -> list[tuple[dict[str, Any], str]]:
+    """Each ``evidence`` item of *value* that emits a ``dg:chunk``, with its
+    ``dg:origin``: an item with a box, on a value that is not ``defaulted``."""
+    evidence = value.get("evidence")
+    if not isinstance(evidence, list) or value.get("method") == ValueMethod.DEFAULTED:
+        return []
+    return [
+        (item, origin)
+        for item in evidence
+        if isinstance(item, dict)
+        and (origin := _origin_from_locations(item.get("locations"))) is not None
+    ]
+
+
+def _kept_supplied_inputs(
+    value: dict[str, Any], fields: int, chunks: int
+) -> list[_SuppliedRef] | None:
+    """*value*'s ``SUPPLIED_INPUTS_KEY`` entries, when the writer keeps them.
+
+    It keeps them when ``dg:calculation`` is written and every input the list
+    names is still there: *fields* of the leaf's ``inputs`` resolve, *chunks*
+    of its ``evidence`` items have a box, and those are all of both lists and
+    as many as the entries name. ``None`` otherwise, and for a malformed
+    list: dgml then writes its own order and ids, as for a leaf with no such
+    key. An input dgml dropped has already made the expression stale, so
+    there is nothing left to keep it true to."""
+    if not _writes_calculation(value):
+        return None
+    raw = value.get(SUPPLIED_INPUTS_KEY)
+    if not isinstance(raw, list):
+        return None
+    kept: list[_SuppliedRef] = []
+    for entry in raw:
+        if not isinstance(entry, dict):
+            return None
+        xml_id, evidence = entry.get("id"), entry.get("evidence")
+        if not isinstance(xml_id, str) or not isinstance(evidence, bool):
+            return None
+        kept.append(_SuppliedRef(xml_id, evidence))
+    named_chunks = sum(1 for ref in kept if ref.evidence)
+    held = tuple(
+        len(entries) if isinstance(entries := value.get(key), list) else 0
+        for key in ("inputs", "evidence")
+    )
+    if not held == (fields, chunks) == (len(kept) - named_chunks, named_chunks):
+        return None
+    return kept
+
+
+def _in_supplied_order(
+    fields: Sequence[_T], chunks: Sequence[_T], kept: Sequence[_SuppliedRef]
+) -> list[_T]:
+    """*fields* and *chunks* merged into the order *kept* lists them, which
+    :func:`_kept_supplied_inputs` has checked names that many of each."""
+    field_iter, chunk_iter = iter(fields), iter(chunks)
+    return [next(chunk_iter if ref.evidence else field_iter) for ref in kept]
+
+
+def _collect_ref_ids(values: dict[str, Any], reserved: Collection[str] = ()) -> _RefIds:
     """Assign an ``xml:id`` to every values-tree path some leaf's ``inputs``
     references. Malformed or dangling paths get no id — the corresponding
-    ``dg:inputs`` entry is dropped at emission."""
-    ids: dict[LeafPath, str] = {}
-    for _path, leaf in walk_input_leaves(values):
+    ``dg:inputs`` entry is dropped at emission.
+
+    The id is dgml's own (:func:`_generated_id`), except for the inputs of a
+    leaf that keeps its supplied list (:func:`_kept_supplied_inputs`): those
+    elements and evidence chunks keep the ``xml:id`` the extractor's XML gave
+    them, so a ``$<xml:id>`` variable in its expression still names its input.
+
+    A supplied id is not kept when it is not an NCName, is in *reserved* (the
+    ids the rest of the file holds), or was already kept for another element.
+    That input gets dgml's id, and a variable naming the supplied one no
+    longer resolves.
+
+    A supplied id that is kept is never given to another element: where
+    dgml's own id for one is a kept supplied id, dgml's gets a ``--<n>``
+    suffix. No expression names an id dgml made, so that one can change, and
+    a variable never comes to name an input other than the one it was
+    written for."""
+    targets: dict[_IdTarget, None] = {}
+    supplied: dict[_IdTarget, str] = {}
+    taken: set[str] = set()
+    for leaf_path, leaf in walk_input_leaves(values):
         refs = leaf.get("inputs")
-        if not isinstance(refs, list):
+        fields: list[_IdTarget] = [
+            (path, None)
+            for raw in (refs if isinstance(refs, list) else [])
+            if (path := _resolvable_input(values, raw)) is not None
+        ]
+        chunks: list[_IdTarget] = [(leaf_path, n) for n in range(len(_boxed_evidence(leaf)))]
+        targets.update(dict.fromkeys([*fields, *chunks]))
+        kept = _kept_supplied_inputs(leaf, len(fields), len(chunks))
+        if kept is None:
             continue
-        for raw in refs:
-            path = _resolvable_input(values, raw)
-            if path is not None and path not in ids:
-                ids[path] = _id_for_path(path)
-    return ids
+        for target, ref in zip(_in_supplied_order(fields, chunks, kept), kept, strict=True):
+            if (
+                _SUPPLIED_ID_RE.fullmatch(ref.xml_id)
+                and ref.xml_id not in reserved
+                and ref.xml_id not in taken
+                and target not in supplied
+            ):
+                supplied[target] = ref.xml_id
+                taken.add(ref.xml_id)
+    own = {target: _generated_id(target) for target in targets if target not in supplied}
+    used = taken.union(own.values(), reserved)
+    for target, base in own.items():
+        if base not in taken:
+            continue
+        n = 2
+        while (xml_id := f"{base}--{n}") in used:
+            n += 1
+        used.add(xml_id)
+        own[target] = xml_id
+    assigned = {**own, **supplied}
+    return _RefIds(
+        elements={path: xml_id for (path, n), xml_id in assigned.items() if n is None},
+        chunks={(path, n): xml_id for (path, n), xml_id in assigned.items() if n is not None},
+    )
 
 
 def _resolvable_input(values: dict[str, Any], raw: Any) -> LeafPath | None:
@@ -565,6 +722,14 @@ def _clear_rejected_marks(values: dict[str, Any]) -> None:
             for loc in locations:
                 if isinstance(loc, dict):
                     loc.pop(REJECTED_KEY, None)
+
+
+def clear_supplied_inputs(values: dict[str, Any]) -> None:
+    """Remove ``SUPPLIED_INPUTS_KEY`` from every leaf, in place: once the XML
+    is written, before the tree is returned. The key is the writer's, and the
+    file read back (:func:`dgml_xml_to_values`) does not carry it."""
+    for _path, leaf in walk_all_leaves(values):
+        leaf.pop(SUPPLIED_INPUTS_KEY, None)
 
 
 def _strip_unboxed_provenance(values: dict[str, Any]) -> int:
@@ -969,12 +1134,12 @@ def _ids_on_cycles(edges: dict[str, list[str]]) -> list[str]:
     return on_cycle
 
 
-def _maybe_set_id(el: etree._Element, path: LeafPath, ids: dict[LeafPath, str]) -> None:
-    if path in ids:
-        el.set(f"{{{XML_NS}}}id", ids[path])
+def _maybe_set_id(el: etree._Element, path: LeafPath, ids: _RefIds) -> None:
+    if path in ids.elements:
+        el.set(f"{{{XML_NS}}}id", ids.elements[path])
 
 
-def _resolved_inputs(value: dict[str, Any], ids: dict[LeafPath, str]) -> list[str]:
+def _resolved_inputs(value: dict[str, Any], ids: _RefIds) -> list[str]:
     """The ``#id`` targets of *value*'s ``inputs`` that resolve in this file."""
     refs = value.get("inputs")
     out: list[str] = []
@@ -983,12 +1148,14 @@ def _resolved_inputs(value: dict[str, Any], ids: dict[LeafPath, str]) -> list[st
             if not isinstance(raw, str):
                 continue
             path = parse_path(raw)
-            if path is not None and path in ids:
-                out.append(f"#{ids[path]}")
+            if path is not None and path in ids.elements:
+                out.append(f"#{ids.elements[path]}")
     return out
 
 
-def _add_evidence(parent: etree._Element, value: dict[str, Any], path: LeafPath) -> list[str]:
+def _add_evidence(
+    parent: etree._Element, value: dict[str, Any], path: LeafPath, ids: _RefIds
+) -> list[str]:
     """Emit each grounded ``evidence`` item of *value* as an anonymous
     ``<dg:chunk xml:id dg:origin>text</dg:chunk>`` under *parent* (so, ahead
     of the field element that uses it) and return their ``#id`` references.
@@ -997,20 +1164,13 @@ def _add_evidence(parent: etree._Element, value: dict[str, Any], path: LeafPath)
     text is printed and a verifier can crop it, but the schema has no field
     for it. Ids are the field's path id plus ``--in-<n>``; a double hyphen
     never comes out of :func:`_id_for_path`, so they can't collide with a
-    field's. Items without a box are dropped (and counted by
-    :func:`count_dropped_inputs`)."""
-    evidence = value.get("evidence")
-    if not isinstance(evidence, list) or value.get("method") == ValueMethod.DEFAULTED:
-        return []
+    field's. ``ids.chunks`` has the id where a write assigned one: a supplied
+    id the chunk keeps, or dgml's (:func:`_collect_ref_ids`). Items without a
+    box are dropped (and counted by :func:`count_dropped_inputs`)."""
     refs: list[str] = []
-    base = _id_for_path(path)
-    for item in evidence:
-        if not isinstance(item, dict):
-            continue
-        origin = _origin_from_locations(item.get("locations"))
-        if origin is None:
-            continue
-        chunk_id = f"{base}--in-{len(refs)}"
+    for item, origin in _boxed_evidence(value):
+        n = len(refs)
+        chunk_id = ids.chunks.get((path, n)) or _generated_id((path, n))
         chunk = etree.SubElement(parent, CHUNK_TAG)
         chunk.set(f"{{{XML_NS}}}id", chunk_id)
         chunk.set(ORIGIN_ATTR, origin)
@@ -1023,7 +1183,7 @@ def _set_unprinted_attrs(
     el: etree._Element,
     value: dict[str, Any],
     value_type: str | None,
-    ids: dict[LeafPath, str],
+    ids: _RefIds,
     enum_values: list[str] | None = None,
     evidence_refs: list[str] | None = None,
 ) -> None:
@@ -1039,7 +1199,12 @@ def _set_unprinted_attrs(
 
     A leaf's ``calculation`` is written as ``dg:calculation`` (DGML 0.72),
     exactly as given, only when ``dg:method="calculated"`` is written: the
-    attribute is not allowed without it."""
+    attribute is not allowed without it.
+
+    ``dg:inputs`` lists the resolved ``inputs``, then the evidence chunks. A
+    leaf that keeps its supplied list (:func:`_kept_supplied_inputs`) lists
+    them in that list's order instead, the order its expression counts
+    ``$in[n]`` in."""
 
     text_str = el.text or ""
     raw_value = value.get("value")
@@ -1071,23 +1236,17 @@ def _set_unprinted_attrs(
     el.set(f"{{{DG_NS}}}value", dg_value)
 
     method = value.get("method")
-    inputs = (
-        []
-        if method == ValueMethod.DEFAULTED
-        else _resolved_inputs(value, ids) + (evidence_refs or [])
-    )
+    inputs: list[str] = []
+    if method != ValueMethod.DEFAULTED:
+        fields, chunks = _resolved_inputs(value, ids), evidence_refs or []
+        kept = _kept_supplied_inputs(value, len(fields), len(chunks))
+        inputs = fields + chunks if kept is None else _in_supplied_order(fields, chunks, kept)
     if inputs:
         el.set(INPUTS_ATTR, format_refs(inputs))
     if method == ValueMethod.DEFAULTED or (method in METHODS and inputs):
         el.set(METHOD_ATTR, method)
-    calculation = value.get("calculation")
-    if (
-        method == ValueMethod.CALCULATED
-        and inputs
-        and isinstance(calculation, str)
-        and calculation.strip()
-    ):
-        el.set(CALCULATION_ATTR, calculation)
+    if inputs and _writes_calculation(value):
+        el.set(CALCULATION_ATTR, value["calculation"])
 
 
 def _add_field(
@@ -1099,10 +1258,10 @@ def _add_field(
     *,
     enum_values: list[str] | None = None,
     path: LeafPath = (),
-    ids: dict[LeafPath, str] | None = None,
+    ids: _RefIds | None = None,
 ) -> None:
-    ids = ids or {}
-    evidence_refs = _add_evidence(parent, value, path)
+    ids = ids if ids is not None else _RefIds()
+    evidence_refs = _add_evidence(parent, value, path, ids)
     el = etree.SubElement(parent, f"{{{docset_ns}}}{tag_name}")
     _maybe_set_id(el, path, ids)
     text = value.get("text")
@@ -1161,7 +1320,7 @@ def _add_tag(
     value: Any,
     *,
     path: LeafPath,
-    ids: dict[LeafPath, str],
+    ids: _RefIds,
 ) -> None:
     if value is None:
         return  # field not extracted — omit the element entirely
@@ -1238,9 +1397,9 @@ def _add_children(
     value: dict[str, Any],
     *,
     path: LeafPath = (),
-    ids: dict[LeafPath, str] | None = None,
+    ids: _RefIds | None = None,
 ) -> None:
-    ids = ids if ids is not None else {}
+    ids = ids if ids is not None else _RefIds()
     for child in children:
         if child.name in value:
             _add_tag(
@@ -1254,15 +1413,20 @@ def _serialize(root: etree._Element) -> str:
 
 
 def _build_extraction(
-    parent: etree._Element, docset_ns: str, vocab: Vocabulary, values: dict[str, Any]
+    parent: etree._Element,
+    docset_ns: str,
+    vocab: Vocabulary,
+    values: dict[str, Any],
+    reserved: Collection[str] = (),
 ) -> etree._Element:
     """Append a ``<dg:extraction>`` element (with the field tree) under *parent*.
 
     Pass 1 (:func:`_collect_ref_ids`) assigns an ``xml:id`` to every path some
     leaf names as an input; pass 2 emits the tree, stamping those ids on the
-    input elements and ``dg:inputs`` on the leaves that use them."""
+    input elements and ``dg:inputs`` on the leaves that use them. *reserved*
+    is the ids the file already holds, which no supplied id may repeat."""
     ext = etree.SubElement(parent, EXTRACTION_TAG)
-    _add_children(ext, docset_ns, vocab.roots, values, ids=_collect_ref_ids(values))
+    _add_children(ext, docset_ns, vocab.roots, values, ids=_collect_ref_ids(values, reserved))
     return ext
 
 
@@ -1287,7 +1451,10 @@ def embed_extraction_into(core_xml: str, values: dict[str, Any], *, vocab: Vocab
     for child in list(root):
         if child.tag == EXTRACTION_TAG:
             root.remove(child)
-    _build_extraction(root, vocab.namespace_uri, vocab, values)
+    # The document tree's ids: an id an extractor's XML supplied is not
+    # written when the tree already has it.
+    reserved = {xml_id for el in root.iter() if (xml_id := el.get(f"{{{XML_NS}}}id"))}
+    _build_extraction(root, vocab.namespace_uri, vocab, values, reserved)
     return _serialize(root)
 
 
@@ -1358,13 +1525,21 @@ class _ParseAcc:
 
     ``problems``, when a list, collects what the conversion would otherwise
     lose silently: a malformed ``dg:origin`` box, a child element in a leaf
-    or an evidence chunk."""
+    or an evidence chunk.
 
-    def __init__(self, problems: list[str] | None = None) -> None:
+    With ``keep_supplied_inputs``, a leaf that carries ``calculation`` also
+    gets ``SUPPLIED_INPUTS_KEY``: its ``dg:inputs`` as written, which the two
+    lists above cannot hold (they lose the order of a chunk listed before a
+    field, and every ``xml:id``)."""
+
+    def __init__(
+        self, problems: list[str] | None = None, *, keep_supplied_inputs: bool = False
+    ) -> None:
         self.id_paths: dict[str, LeafPath] = {}
         self.chunks: dict[str, dict[str, Any]] = {}
         self.with_inputs: list[dict[str, Any]] = []
         self.problems = problems
+        self.keep_supplied_inputs = keep_supplied_inputs
 
     def locations(self, origin: str | None, where: str) -> list[dict[str, Any]]:
         """*origin*'s boxes; a malformed one is a problem at *where*."""
@@ -1417,6 +1592,11 @@ class _ParseAcc:
         for leaf in self.with_inputs:
             inputs: list[str] = []
             evidence: list[dict[str, Any]] = []
+            # None once a reference names nothing in this file: the writer
+            # drops that input, so there is no list to keep.
+            supplied: list[dict[str, Any]] | None = (
+                [] if self.keep_supplied_inputs and "calculation" in leaf else None
+            )
             for raw in leaf["inputs"]:
                 local = raw[1:] if raw.startswith("#") else None
                 if local is not None and local in self.chunks:
@@ -1425,12 +1605,18 @@ class _ParseAcc:
                     inputs.append(path_to_str(self.id_paths[local]))
                 else:
                     inputs.append(raw)
+                    supplied = None
+                    continue
+                if supplied is not None:
+                    supplied.append({"id": local, "evidence": local in self.chunks})
             if inputs:
                 leaf["inputs"] = inputs
             else:
                 del leaf["inputs"]
             if evidence:
                 leaf["evidence"] = evidence
+            if supplied:
+                leaf[SUPPLIED_INPUTS_KEY] = supplied
 
 
 def _leaf_value(
@@ -1581,16 +1767,23 @@ def root_to_values(
     *,
     vocab: Vocabulary | None = None,
     problems: list[str] | None = None,
+    keep_supplied_inputs: bool = False,
 ) -> dict[str, Any]:
     """:func:`dgml_xml_to_values` over an already parsed document.
 
     With *problems*, what the conversion reads past is appended to it as
     ``"<where>: <why>"`` lines: a ``dg:origin`` box that is not five whole
     numbers, and a child element in a value's element or an evidence chunk
-    (only its leading text is read)."""
+    (only its leading text is read).
+
+    With *keep_supplied_inputs*, for a tree dgml writes back as XML: a leaf
+    with ``calculation`` also carries ``SUPPLIED_INPUTS_KEY``, so the writer
+    keeps the ``dg:inputs`` order and the ``xml:id``\\s its expression was
+    written against. Remove it with :func:`clear_supplied_inputs` before the
+    tree is returned to a caller."""
     container = next((c for c in root if c.tag == EXTRACTION_TAG), root)
     out: dict[str, Any] = {}
-    acc = _ParseAcc(problems)
+    acc = _ParseAcc(problems, keep_supplied_inputs=keep_supplied_inputs)
     acc.record_chunks(container)
     by_name = {t.name: t for t in vocab.roots} if vocab is not None else {}
     # Where a name repeats the last is taken, and only it is converted: an

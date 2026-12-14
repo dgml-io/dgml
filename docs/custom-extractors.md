@@ -319,13 +319,32 @@ the tree, not the document you returned. Provide:
 | In your XML | In the DGML dgml writes |
 | --- | --- |
 | Text, `dg:value`, `dg:origin`, `dg:method` | Kept, after the checks below. |
-| `dg:inputs` | Kept: a reference to a field becomes its path, one to a `dg:chunk` becomes `evidence`, and both are written again. A reference to an id the document lacks stays as written. |
+| `dg:inputs` | Kept: a reference to a field becomes its path, one to a `dg:chunk` becomes `evidence`, and both are written again, fields first and then chunks. A reference to an id the document lacks stays as written. |
+| `dg:calculation` | Kept as written, on a value with `dg:method="calculated"` and no `dg:origin`. On any other value the output is refused. |
 | `xsi:type` | Not read. dgml writes the type the docset's schema declares for the field, or the one it detects in the text. |
 | `xml:id` | Not kept. dgml gives the elements a `dg:inputs` names ids it derives from their paths. |
 
+A value with `dg:calculation` is the exception to the `dg:inputs` and `xml:id`
+rows. Its expression counts on the order of `dg:inputs` (`$in[1]`) and on the
+ids of its inputs (`$<xml:id>`), so dgml writes both as you gave them:
+
+- Its `dg:inputs` keeps your order, with fields and chunks in any order.
+- The fields and chunks it names keep your `xml:id`.
+- This holds while dgml writes every one of its inputs. When dgml drops one (a
+  reference that names nothing in the document, or a value or chunk that is
+  dropped), it writes the rest fields first and with its own ids, and leaves
+  the expression as it was.
+- An id is unique in the file dgml writes. An input whose id the file's
+  generated document tree already holds gets dgml's id.
+- An id of yours that is kept always names the input you gave it to. Where it
+  is also the id dgml derives for another element, that element's id gets a
+  suffix (`vendor--2`).
+- A chunk that two values name is written once for each. The first keeps its
+  id and the second gets dgml's.
+
 Beyond the refusals above, dgml reads from `dg:extraction` only what the
 conversion recognises: the schema's elements, their text and the attributes in
-the table. Anything else is ignored with no error, where the values form would
+the table above. Anything else is ignored with no error, where the values form would
 refuse it, so check the values written and `dropped_unboxed` while you develop
 an extractor. In particular:
 
