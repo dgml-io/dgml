@@ -726,19 +726,124 @@ def test_an_input_that_loses_its_id_does_not_take_another_inputs() -> None:
     assert xml.count('xml:id="p1"') == 1
 
 
-def test_a_chunk_two_values_name_keeps_its_id_for_the_first_only() -> None:
-    """Evidence is held per value, so a chunk two values name is written once
-    for each. An id is unique in the file, so the second copy gets dgml's."""
-    tax = (
-        '<docset:Tax dg:value="1" dg:inputs="#n1" dg:method="calculated" '
-        'dg:calculation="$in[1] div 10">1</docset:Tax>'
-    )
-    tree = _supplied_tree(_SUPPLIED_XML.replace("</dg:extraction>", tax + "</dg:extraction>"))
+#: A second calculated value that names the total's chunk by its id.
+_TAX_XML = (
+    '<docset:Tax dg:value="1" dg:inputs="#n1" dg:method="calculated" '
+    'dg:calculation="$n1 div 10">1</docset:Tax>'
+)
+
+
+def _two_values_one_chunk() -> dict[str, Any]:
+    return _supplied_tree(_SUPPLIED_XML.replace("</dg:extraction>", _TAX_XML + "</dg:extraction>"))
+
+
+def test_a_chunk_two_calculations_name_is_written_once() -> None:
+    """Evidence is held per value, so the one chunk two values name arrives
+    as an item on each. Both expressions may name it by its id (``$n1``), so
+    it is written once, under that id, and both ``dg:inputs`` reference it."""
+    vocab = parse_rnc(_TOTAL_RNC)
+    tree = _two_values_one_chunk()
+    xml = standalone_extraction_doc(tree, vocab=vocab)
+    assert 'dg:inputs="#n1; #q1; #p1"' in _total_line(xml)
+    assert 'dg:inputs="#n1" dg:method="calculated" dg:calculation="$n1 div 10"' in xml
+    assert xml.count("<dg:chunk xml:id=") == 1 and xml.count('xml:id="n1"') == 1
+    assert provenance_issues(xml) == []
+
+    # Each value reads the chunk back as its own evidence.
+    clear_supplied_inputs(tree)
+    assert dgml_xml_to_values(xml, vocab=vocab) == tree
+
+
+def test_a_chunk_one_value_names_twice_is_written_once() -> None:
+    """``$in`` has one item for each reference, so both stay in ``dg:inputs``."""
+    twice = _SUPPLIED_XML.replace("#n1; #q1; #p1", "#n1; #q1; #n1")
+    xml = standalone_extraction_doc(_supplied_tree(twice), vocab=parse_rnc(_TOTAL_RNC))
+    assert 'dg:inputs="#n1; #q1; #n1"' in _total_line(xml)
+    assert xml.count("<dg:chunk xml:id=") == 1
+    assert provenance_issues(xml) == []
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        # Another text, box, type or value under the same id: not that chunk.
+        lambda tax: tax["evidence"][0].__setitem__("text", "11"),
+        lambda tax: tax["evidence"][0].__setitem__(
+            "locations", [{"page_number": 2, "bounding_box": [5, 1, 6, 2]}]
+        ),
+        lambda tax: tax["evidence"][0].__setitem__("type", "integer"),
+        lambda tax: tax["evidence"][0].__setitem__("value", "10.0"),
+        # A value whose list is not kept is written with dgml's ids throughout.
+        lambda tax: tax.__setitem__("method", "inferred"),
+    ],
+)
+def test_a_chunk_is_shared_only_where_it_is_the_same_chunk(change: Any) -> None:
+    tree = _two_values_one_chunk()
+    change(tree["Tax"])
     xml = standalone_extraction_doc(tree, vocab=parse_rnc(_TOTAL_RNC))
     assert 'dg:inputs="#n1; #q1; #p1"' in _total_line(xml)
     assert xml.count('xml:id="n1"') == 1
     assert '<dg:chunk xml:id="tax--in-0"' in xml and 'dg:inputs="#tax--in-0"' in xml
     assert provenance_issues(xml) == []
+
+
+def test_a_chunks_type_and_value_are_read_and_written_back() -> None:
+    """A ``dg:calculation`` reads an input's typed value: its ``dg:value``
+    cast to its ``xsi:type``, and its text only without them (DGML 0.72, §13
+    rule 8). A chunk printed as "$10.50" computes only with both."""
+    vocab = parse_rnc(_TOTAL_RNC)
+    typed = _SUPPLIED_XML.replace(
+        '<dg:chunk xml:id="n1" dg:origin="1 5 1 6 2">10</dg:chunk>',
+        '<dg:chunk xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xml:id="n1" '
+        'xsi:type="decimal" dg:value="10.50" dg:origin="1 5 1 6 2">$10.50</dg:chunk>',
+    )
+    tree = _supplied_tree(typed)
+    assert tree["Total"]["evidence"] == [
+        {
+            "text": "$10.50",
+            "locations": [{"page_number": 1, "bounding_box": [5, 1, 6, 2]}],
+            "value": "10.50",
+            "type": "decimal",
+        }
+    ]
+    xml = standalone_extraction_doc(tree, vocab=vocab)
+    assert (
+        '<dg:chunk xml:id="n1" xsi:type="decimal" dg:value="10.50" '
+        'dg:origin="1 5 1 6 2">$10.50</dg:chunk>'
+    ) in xml
+    clear_supplied_inputs(tree)
+    assert dgml_xml_to_values(xml, vocab=vocab) == tree
+
+    # Either attribute alone is kept as it is.
+    for attr in (' xsi:type="decimal"', ' dg:value="10.50"'):
+        written = standalone_extraction_doc(_supplied_tree(typed.replace(attr, "")), vocab=vocab)
+        assert attr not in written and typed.count(attr) == 1
+        other = ' dg:value="10.50"' if "type" in attr else ' xsi:type="decimal"'
+        assert f'<dg:chunk xml:id="n1"{other} dg:origin=' in written
+
+
+def test_a_chunks_type_is_written_with_no_prefix() -> None:
+    """dgml binds no prefix for XML Schema in the file it writes. A name
+    under a prefix bound to it is the same type; any other names none."""
+    xsi = 'xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"'
+
+    def chunk_type(attrs: str) -> Any:
+        xml = _SUPPLIED_XML.replace('<dg:chunk xml:id="n1"', f'<dg:chunk {xsi} {attrs} xml:id="n1"')
+        return _supplied_tree(xml)["Total"]["evidence"][0].get("type")
+
+    assert chunk_type('xmlns:xs="http://www.w3.org/2001/XMLSchema" xsi:type="xs:decimal"') == (
+        "decimal"
+    )
+    assert chunk_type('xmlns:acme="http://example.com/types" xsi:type="acme:money"') is None
+    assert chunk_type('xsi:type="xs:decimal"') is None  # a prefix bound to nothing
+    assert chunk_type('xsi:type="not a name"') is None
+
+    # A values tree's own item: a type the file could not resolve is not written.
+    tree = _supplied_tree()
+    tree["Total"]["evidence"][0]["type"] = "xs:decimal"
+    assert "xsi:type" not in standalone_extraction_doc(tree, vocab=parse_rnc(_TOTAL_RNC)).replace(
+        'xsi:type="integer"', ""
+    )
 
 
 def test_a_supplied_id_the_document_tree_holds_is_not_kept() -> None:

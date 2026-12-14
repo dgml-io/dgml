@@ -582,7 +582,9 @@ def validate_extractor_output(
     the leaf keys (and dgml's own ``SUPPLIED_INPUTS_KEY``, which the tree of an
     XML output carries), with ``value`` a string, ``method`` one of the three,
     ``inputs`` a non-empty list of non-empty strings, and ``calculation`` a
-    non-empty string on a leaf whose ``method`` is ``calculated``; every location is a dict
+    non-empty string on a leaf whose ``method`` is ``calculated``; an
+    ``evidence`` item's ``value``, if present, is a string and its ``type`` an
+    XSD type name with no prefix; every location is a dict
     with ``page_number`` in ``1..page_count`` and a ``bounding_box`` of four
     ints, ``left < right``, ``top < bottom``, inside the page's pixel size when
     *page_size* knows it. ``usage`` and ``stats`` are not checked here: they
@@ -748,6 +750,7 @@ def _leaf_problems(
 ) -> list[str]:
     """Leaf-shape and location problems, walking by the vocabulary so a
     ``choice`` leaf is told apart from its group form."""
+    from .extraction_xml import evidence_type
     from .matching import path_to_str
 
     problems: list[str] = []
@@ -810,6 +813,16 @@ def _leaf_problems(
                     ):
                         problems.append(f"{path_to_str(item_path)}: must be {{text, locations}}")
                         continue
+                    # The chunk's dg:value and xsi:type, which a calculation
+                    # reads. dgml writes no prefix binding for XML Schema, so
+                    # the type is a bare name.
+                    if "value" in item and not isinstance(item["value"], str):
+                        problems.append(f"{path_to_str(item_path)}.value: must be a string")
+                    if "type" in item and evidence_type(item) is None:
+                        problems.append(
+                            f"{path_to_str(item_path)}.type: must be an XSD type name "
+                            "with no prefix, such as 'decimal'"
+                        )
                     check_locations(item["locations"], item_path + ("locations",))
 
     def check_locations(locations: Any, path: LeafPath) -> None:

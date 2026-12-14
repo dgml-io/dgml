@@ -5144,7 +5144,12 @@ def _normalized_evidence(raw: Any) -> list[dict[str, Any]]:
     locations}``: non-empty verbatim ``text`` and a page to ground it on —
     the tool's flat ``page_number``, or a ``locations`` list. Anything else
     can't be grounded, so it can't become a ``dg:chunk`` a verifier could
-    crop."""
+    crop.
+
+    An item's string ``value`` and ``type`` are kept: the ``dg:value`` and
+    ``xsi:type`` of its chunk, which a ``dg:calculation`` reads in place of
+    the text. A custom extractor returns them; phase 1's tool schema has
+    neither."""
     if not isinstance(raw, list):
         return []
     out: list[dict[str, Any]] = []
@@ -5168,7 +5173,8 @@ def _normalized_evidence(raw: Any) -> list[dict[str, Any]]:
             # An empty or unusable ``locations`` must not hide the flat page.
             pages = [{"page_number": item["page_number"]}]
         if pages:
-            out.append({"text": text, "locations": pages})
+            typed = {k: item[k] for k in ("value", "type") if isinstance(item.get(k), str)}
+            out.append({"text": text, "locations": pages, **typed})
     return out
 
 
@@ -5188,7 +5194,8 @@ def _normalize_leaf_provenance(values: Any) -> int:
     * ``inputs`` is a non-empty list of strings, or absent;
     * ``evidence`` (printed text the value used that the schema doesn't
       extract) is a non-empty list of ``{text, locations}`` items, each with
-      a page to ground on, or absent;
+      a page to ground on (and its string ``value`` and ``type``, if any),
+      or absent;
     * ``method`` is one of ``calculated``/``inferred``/``defaulted``, or absent;
     * a leaf with at least one usable location is printed (in full, or in part
       when it also has ``inputs``) and never carries a ``method``;

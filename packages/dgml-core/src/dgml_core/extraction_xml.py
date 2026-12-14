@@ -97,6 +97,7 @@ from .matching import (
 
 DG_NS = "http://dgml.io/ns/dg#"
 XSI_NS = "http://www.w3.org/2001/XMLSchema-instance"
+XSD_NS = "http://www.w3.org/2001/XMLSchema"
 XML_NS = "http://www.w3.org/XML/1998/namespace"
 
 _NSMAP_BASE = {"dg": DG_NS, "xsi": XSI_NS}
@@ -180,10 +181,13 @@ class _SuppliedRef(NamedTuple):
 class _RefIds:
     """The ``xml:id``\\s one write assigns. ``elements`` has one for every
     path some leaf names as an input. ``chunks`` has one for every evidence
-    chunk, by ``(leaf path, n)`` for the leaf's n-th boxed item."""
+    chunk, by ``(leaf path, n)`` for the leaf's n-th boxed item. ``shared``
+    holds the chunks another leaf's chunk stands for: they name its id in
+    ``dg:inputs`` and emit no ``dg:chunk`` of their own."""
 
     elements: dict[LeafPath, str] = field(default_factory=dict)
     chunks: dict[tuple[LeafPath, int], str] = field(default_factory=dict)
+    shared: frozenset[tuple[LeafPath, int]] = frozenset()
 
 
 # What gets an id: ``(path, None)`` for the element at a path, ``(leaf path,
@@ -192,8 +196,13 @@ _IdTarget = tuple[LeafPath, int | None]
 
 # A supplied id dgml writes back: letters, digits, ``_``, ``-`` and ``.``, not
 # starting with a digit, ``-`` or ``.``. That is an NCName, so it is a valid
-# ``dg:inputs`` reference and a valid variable name.
-_SUPPLIED_ID_RE = re.compile(r"[^\W\d][\w.\-]*")
+# ``dg:inputs`` reference and a valid variable name. An evidence chunk's
+# ``xsi:type`` is held to the same form: a type name with no prefix.
+_NCNAME_RE = re.compile(r"[^\W\d][\w.\-]*")
+
+# What two evidence chunks must share to be one chunk: text, ``dg:origin``,
+# ``xsi:type`` and ``dg:value``.
+_ChunkContent = tuple[str, str, str | None, str | None]
 
 _T = TypeVar("_T")
 
@@ -230,6 +239,26 @@ def _boxed_evidence(value: dict[str, Any]) -> list[tuple[dict[str, Any], str]]:
         if isinstance(item, dict)
         and (origin := _origin_from_locations(item.get("locations"))) is not None
     ]
+
+
+def evidence_type(item: dict[str, Any]) -> str | None:
+    """The ``xsi:type`` an evidence item's chunk carries: its ``type`` when
+    that is an XSD type name with no prefix (``decimal``). dgml binds no
+    prefix for XML Schema in the file it writes, so another form names no
+    type there and is not written."""
+    xsi_type = item.get("type")
+    return xsi_type if isinstance(xsi_type, str) and _NCNAME_RE.fullmatch(xsi_type) else None
+
+
+def _evidence_value(item: dict[str, Any]) -> str | None:
+    """The ``dg:value`` an evidence item's chunk carries: its ``value``, as
+    given. A ``dg:calculation`` reads it in place of the chunk's text."""
+    dg_value = item.get("value")
+    return dg_value if isinstance(dg_value, str) else None
+
+
+def _chunk_content(item: dict[str, Any], origin: str) -> _ChunkContent:
+    return (str(item.get("text", "")), origin, evidence_type(item), _evidence_value(item))
 
 
 def _kept_supplied_inputs(
@@ -291,6 +320,13 @@ def _collect_ref_ids(values: dict[str, Any], reserved: Collection[str] = ()) -> 
     That input gets dgml's id, and a variable naming the supplied one no
     longer resolves.
 
+    The exception is a chunk two leaves name: evidence is held per leaf, so
+    the extractor's one ``dg:chunk`` arrives as an item on each. Where a
+    supplied id was already kept for a chunk with the same text, box, type
+    and value, the later item is that chunk: it gets the same id and is
+    listed in ``shared``, so the chunk is written once and each leaf's
+    variable for it still resolves.
+
     A supplied id that is kept is never given to another element: where
     dgml's own id for one is a kept supplied id, dgml's gets a ``--<n>``
     suffix. No expression names an id dgml made, so that one can change, and
@@ -299,6 +335,8 @@ def _collect_ref_ids(values: dict[str, Any], reserved: Collection[str] = ()) -> 
     targets: dict[_IdTarget, None] = {}
     supplied: dict[_IdTarget, str] = {}
     taken: set[str] = set()
+    kept_chunks: dict[str, _ChunkContent] = {}
+    shared: set[tuple[LeafPath, int]] = set()
     for leaf_path, leaf in walk_input_leaves(values):
         refs = leaf.get("inputs")
         fields: list[_IdTarget] = [
@@ -306,20 +344,30 @@ def _collect_ref_ids(values: dict[str, Any], reserved: Collection[str] = ()) -> 
             for raw in (refs if isinstance(refs, list) else [])
             if (path := _resolvable_input(values, raw)) is not None
         ]
-        chunks: list[_IdTarget] = [(leaf_path, n) for n in range(len(_boxed_evidence(leaf)))]
+        boxed = _boxed_evidence(leaf)
+        chunks: list[_IdTarget] = [(leaf_path, n) for n in range(len(boxed))]
         targets.update(dict.fromkeys([*fields, *chunks]))
         kept = _kept_supplied_inputs(leaf, len(fields), len(chunks))
         if kept is None:
             continue
         for target, ref in zip(_in_supplied_order(fields, chunks, kept), kept, strict=True):
-            if (
-                _SUPPLIED_ID_RE.fullmatch(ref.xml_id)
+            if target in supplied:
+                continue
+            # A chunk target is this leaf's own n-th boxed item.
+            n = target[1]
+            content = None if n is None else _chunk_content(*boxed[n])
+            if n is not None and kept_chunks.get(ref.xml_id) == content:
+                supplied[target] = ref.xml_id
+                shared.add((leaf_path, n))
+            elif (
+                _NCNAME_RE.fullmatch(ref.xml_id)
                 and ref.xml_id not in reserved
                 and ref.xml_id not in taken
-                and target not in supplied
             ):
                 supplied[target] = ref.xml_id
                 taken.add(ref.xml_id)
+                if content is not None:
+                    kept_chunks[ref.xml_id] = content
     own = {target: _generated_id(target) for target in targets if target not in supplied}
     used = taken.union(own.values(), reserved)
     for target, base in own.items():
@@ -334,6 +382,7 @@ def _collect_ref_ids(values: dict[str, Any], reserved: Collection[str] = ()) -> 
     return _RefIds(
         elements={path: xml_id for (path, n), xml_id in assigned.items() if n is None},
         chunks={(path, n): xml_id for (path, n), xml_id in assigned.items() if n is not None},
+        shared=frozenset(shared),
     )
 
 
@@ -1166,16 +1215,28 @@ def _add_evidence(
     never comes out of :func:`_id_for_path`, so they can't collide with a
     field's. ``ids.chunks`` has the id where a write assigned one: a supplied
     id the chunk keeps, or dgml's (:func:`_collect_ref_ids`). Items without a
-    box are dropped (and counted by :func:`count_dropped_inputs`)."""
+    box are dropped (and counted by :func:`count_dropped_inputs`).
+
+    An item's ``type`` and ``value`` are written as the chunk's ``xsi:type``
+    and ``dg:value``, as given: a ``dg:calculation`` reads an input's typed
+    value, not its text (DGML 0.72, §13 rules 7 and 8). An item in
+    ``ids.shared`` is a chunk another leaf already emits: only its reference
+    is returned."""
     refs: list[str] = []
-    for item, origin in _boxed_evidence(value):
-        n = len(refs)
+    for n, (item, origin) in enumerate(_boxed_evidence(value)):
         chunk_id = ids.chunks.get((path, n)) or _generated_id((path, n))
+        refs.append(f"#{chunk_id}")
+        if (path, n) in ids.shared:
+            continue
         chunk = etree.SubElement(parent, CHUNK_TAG)
         chunk.set(f"{{{XML_NS}}}id", chunk_id)
+        xsi_type, dg_value = evidence_type(item), _evidence_value(item)
+        if xsi_type is not None:
+            chunk.set(f"{{{XSI_NS}}}type", xsi_type)
+        if dg_value is not None:
+            chunk.set(f"{{{DG_NS}}}value", dg_value)
         chunk.set(ORIGIN_ATTR, origin)
         chunk.text = str(item.get("text", ""))
-        refs.append(f"#{chunk_id}")
     return refs
 
 
@@ -1513,12 +1574,28 @@ def _local_name(el: etree._Element) -> str:
     return str(tag)
 
 
+def _unprefixed_xsd_type(el: etree._Element) -> str | None:
+    """*el*'s ``xsi:type`` as dgml writes one, a type name with no prefix:
+    ``decimal`` as is, and ``xs:decimal`` as ``decimal`` when the prefix is
+    bound to XML Schema there, which names the same type (DGML 0.72, §13 rule
+    8). ``None`` for an element with none, and for a name under any other
+    prefix, which the file dgml writes could not resolve."""
+    raw = el.get(f"{{{XSI_NS}}}type")
+    if raw is None:
+        return None
+    prefix, sep, local = raw.strip().rpartition(":")
+    if sep and el.nsmap.get(prefix) != XSD_NS:
+        return None
+    return local if _NCNAME_RE.fullmatch(local) else None
+
+
 class _ParseAcc:
     """Per-parse collector for ``dg:inputs`` resolution.
 
     ``id_paths`` maps every ``xml:id`` seen to its values-tree path;
     ``chunks`` maps each evidence ``dg:chunk`` id to its ``{text,
-    locations}``; ``with_inputs`` holds the leaves whose ``inputs`` still
+    locations}``, with the ``value`` and ``type`` of a chunk that carries
+    ``dg:value`` or ``xsi:type``; ``with_inputs`` holds the leaves whose ``inputs`` still
     carry raw ``#id`` references. :meth:`resolve` rewrites those once the
     whole tree has been walked: a chunk reference moves to the leaf's
     ``evidence``, a field reference becomes its dotted path.
@@ -1578,10 +1655,19 @@ class _ParseAcc:
                 continue
             where = f"dg:chunk #{xml_id}"
             self.check_text_only(chunk, where, "an evidence chunk")
-            self.chunks[xml_id] = {
+            item: dict[str, Any] = {
                 "text": (chunk.text or "").strip(),
                 "locations": self.locations(chunk.get(ORIGIN_ATTR), where),
             }
+            # A dg:calculation reads a chunk's typed value, not its text, so
+            # the two attributes that give it are part of the evidence.
+            dg_value = chunk.get(f"{{{DG_NS}}}value")
+            if dg_value is not None:
+                item["value"] = dg_value
+            xsi_type = _unprefixed_xsd_type(chunk)
+            if xsi_type is not None:
+                item["type"] = xsi_type
+            self.chunks[xml_id] = item
 
     def record(self, el: etree._Element, path: LeafPath) -> None:
         xml_id = el.get(f"{{{XML_NS}}}id")

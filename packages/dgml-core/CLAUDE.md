@@ -190,7 +190,12 @@ A `dg:calculation` counts on both (`$in[n]`, `$<xml:id>`), so for a leaf with
 one `output_values` also records the `dg:inputs` as written, under
 `SUPPLIED_INPUTS_KEY` (`dg_refs.py`). The writer keeps that order and those ids
 while every input is still there (`_kept_supplied_inputs`, `_collect_ref_ids`)
-and otherwise writes its own, as for a tree with no such key. The key is
+and otherwise writes its own, as for a tree with no such key. Evidence is held
+per leaf, so a chunk two such leaves name arrives as an item on each: the
+writer emits it once, under the supplied id, and both reference it
+(`_RefIds.shared`). An expression reads an input's typed value, not its text,
+so an evidence item also carries its chunk's `dg:value` and `xsi:type` as
+`value` and `type`, written back as given. The key is
 dgml's, not part of the values shape: validation checks only its form, the job
 record carries it so a replay writes the same file, `finish` removes it from
 the values returned, and a file read (`dgml_xml_to_values`) never sets it. See

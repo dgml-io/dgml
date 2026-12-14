@@ -1035,6 +1035,18 @@ def test_validate_accepts_a_good_tree_and_nothing_found() -> None:
             "VendorName.evidence[0]: must be {text, locations}",
         ),
         (
+            lambda t: t["Contract"]["VendorName"].__setitem__(
+                "evidence", [{"text": "x", "locations": [_loc()], "value": 3}]
+            ),
+            "VendorName.evidence[0].value: must be a string",
+        ),
+        (
+            lambda t: t["Contract"]["VendorName"].__setitem__(
+                "evidence", [{"text": "x", "locations": [_loc()], "type": "xs:decimal"}]
+            ),
+            "VendorName.evidence[0].type: must be an XSD type name with no prefix",
+        ),
+        (
             lambda t: t["Contract"]["LineItems"][0]["Quantity"]["locations"].append(_loc(page=0)),
             "Contract.LineItems[0].Quantity.locations[1].page_number",
         ),
@@ -1630,6 +1642,34 @@ def test_an_xml_outputs_calculation_keeps_the_inputs_it_was_written_against(
     word_count = result.values["word_count"]
     assert SUPPLIED_INPUTS_KEY not in word_count
     assert (word_count["inputs"], len(word_count["evidence"])) == (["title"], 1)
+    vocab = parse_rnc(DocSetStore(workspace).get_schema(ds_id))
+    assert dgml_xml_to_values(xml, vocab=vocab) == result.values
+
+
+def test_an_xml_outputs_chunk_keeps_its_type_and_value(workspace: Workspace, fake: str) -> None:
+    """A ``dg:calculation`` reads a chunk's typed value, not its text, so the
+    chunk's ``xsi:type`` and ``dg:value`` go through the whole run: the
+    conversion, the normalization, the box check and the write."""
+    fid = "f1aaaaaaaaaa"
+    ds_id = _seed(workspace, fid)
+    DocSetStore(workspace).set_schema(ds_id, _COMPUTED_RNC)
+    typed = (
+        '<dg:chunk xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xml:id="c1" '
+        'xsi:type="integer" dg:value="2"'
+    )
+    assert _SUPPLIED_XML.count('<dg:chunk xml:id="c1"') == 1
+    FakeExtractor.outputs[fid] = ExtractorOutput(
+        xml=_SUPPLIED_XML.replace('<dg:chunk xml:id="c1"', typed)
+    )
+    result = extract_values(workspace, ds_id, fid, config=_config(fake))
+
+    xml = workspace.blobs.get_blob(result.xml_key).decode("utf-8")
+    assert (
+        '<dg:chunk xml:id="c1" xsi:type="integer" dg:value="2" '
+        'dg:origin="1 100 210 290 242">Hello world</dg:chunk>'
+    ) in xml
+    (item,) = result.values["word_count"]["evidence"]
+    assert (item["text"], item["type"], item["value"]) == ("Hello world", "integer", "2")
     vocab = parse_rnc(DocSetStore(workspace).get_schema(ds_id))
     assert dgml_xml_to_values(xml, vocab=vocab) == result.values
 

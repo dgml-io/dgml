@@ -272,6 +272,11 @@ leaf dict, a container a dict, a collection a list of entries. Every leaf is:
     it against `dg:inputs`.
   - Return only inputs that resolve. An input dgml drops or re-points changes
     `dg:inputs` and leaves the expression as it was.
+  - The expression reads each input's typed value, not its text. A field
+    gets its type from the schema. An `evidence` item whose text is not
+    already that value (`$118.92`) carries `value` (`"118.92"`) and `type`
+    (`"decimal"`, an XSD type name with no prefix), written as the chunk's
+    `dg:value` and `xsi:type` exactly as returned.
   - It is written only with `dg:method="calculated"`. A value with
     `locations` is printed, and is written with neither.
 
@@ -312,7 +317,9 @@ the tree, not the document you returned. Provide:
   child element is refused), each named by the `dg:inputs` of the value that
   uses it. They go inside `dg:extraction`, outside any value's element. A
   chunk elsewhere in the document is not read as evidence, and a reference to
-  it stays as written.
+  it stays as written. A chunk a `dg:calculation` reads carries `xsi:type`
+  and `dg:value` whenever its text is not already the value (DGML 0.72, §13
+  rule 7).
 - Every `xml:id` unique and a valid XML name, so not one that starts with a
   digit. Another is refused as not well formed.
 
@@ -321,7 +328,8 @@ the tree, not the document you returned. Provide:
 | Text, `dg:value`, `dg:origin`, `dg:method` | Kept, after the checks below. |
 | `dg:inputs` | Kept: a reference to a field becomes its path, one to a `dg:chunk` becomes `evidence`, and both are written again, fields first and then chunks. A reference to an id the document lacks stays as written. |
 | `dg:calculation` | Kept as written, on a value with `dg:method="calculated"` and no `dg:origin`. On any other value the output is refused. |
-| `xsi:type` | Not read. dgml writes the type the docset's schema declares for the field, or the one it detects in the text. |
+| `xsi:type` on a field | Not read. dgml writes the type the docset's schema declares for the field, or the one it detects in the text. |
+| `dg:value` and `xsi:type` on a `dg:chunk` | Kept as written: no schema declares a chunk's type. The type is written with no prefix, so `xs:decimal` becomes `decimal` when `xs` is bound to XML Schema. A type under any other prefix is left out. |
 | `xml:id` | Not kept. dgml gives the elements a `dg:inputs` names ids it derives from their paths. |
 
 A value with `dg:calculation` is the exception to the `dg:inputs` and `xml:id`
@@ -339,8 +347,10 @@ ids of its inputs (`$<xml:id>`), so dgml writes both as you gave them:
 - An id of yours that is kept always names the input you gave it to. Where it
   is also the id dgml derives for another element, that element's id gets a
   suffix (`vendor--2`).
-- A chunk that two values name is written once for each. The first keeps its
-  id and the second gets dgml's.
+- A chunk that two values with `dg:calculation` name is written once, under
+  your id, and both `dg:inputs` reference it. A value without
+  `dg:calculation` that names the same chunk gets its own copy, under dgml's
+  id.
 
 Beyond the refusals above, dgml reads from `dg:extraction` only what the
 conversion recognises: the schema's elements, their text and the attributes in
@@ -375,8 +385,10 @@ The output is validated before anything else touches it; a failure is
    tree, or roots set to `null`, is a legal "nothing found".
 3. Each leaf: `text` is a string; `value`, if present, a string; `method` one
    of `calculated`, `inferred`, `defaulted`; `inputs` a non-empty list of
-   non-empty strings; `evidence` a list of `{text, locations}`; `calculation`,
-   if present, a non-empty string on a leaf whose `method` is `calculated`.
+   non-empty strings; `evidence` a list of `{text, locations}`, where an
+   item's `value`, if present, is a string and its `type` an XSD type name
+   with no prefix; `calculation`, if present, a non-empty string on a leaf
+   whose `method` is `calculated`.
 4. Each location: `page_number` in `1..page_count`; `bounding_box` four
    integers with `left < right` and `top < bottom`, inside the page's pixel
    size when it is known.

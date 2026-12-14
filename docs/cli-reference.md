@@ -1970,6 +1970,12 @@ expression it was computed with. `$in` is the sequence of its inputs, in
   [custom extractor](custom-extractors.md) returns the key. dgml's own
   pipeline never produces one.
 - It is written only on an element that carries `dg:method="calculated"`.
+- The expression reads each input's typed value, so an `evidence` item may
+  carry `value` and `type`: the `dg:value` and `xsi:type` of its `dg:chunk`
+  (`{"text": "$118.92", "locations": [...], "value": "118.92", "type":
+  "decimal"}`). `get-values` returns the two keys on an item whose chunk has
+  the attributes. They are optional and new in the JSON output; an item
+  without them is unchanged.
 - dgml writes the expression as returned. It does not evaluate it or check it
   against `dg:inputs`.
 

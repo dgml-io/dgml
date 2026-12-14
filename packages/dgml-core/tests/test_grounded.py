@@ -3294,6 +3294,29 @@ def test_normalize_leaf_provenance_keeps_only_groundable_evidence() -> None:
     assert values["Grace"] == {"text": "0", "method": "defaulted"}
 
 
+def test_normalize_leaf_provenance_keeps_an_evidence_items_type_and_value() -> None:
+    """They become the chunk's ``xsi:type`` and ``dg:value``, which a
+    ``dg:calculation`` reads in place of its text. Only strings are kept."""
+    from dgml_core.grounded import _normalize_leaf_provenance
+
+    page = [{"page_number": 1}]
+    values: dict[str, Any] = {
+        "Total": {
+            "text": "128.92",
+            "method": "calculated",
+            "evidence": [
+                {"text": "$118.92", "locations": page, "value": "118.92", "type": "decimal"},
+                {"text": "10.00", "locations": page, "value": 10, "type": None, "note": "x"},
+            ],
+        }
+    }
+    _normalize_leaf_provenance(values)
+    assert values["Total"]["evidence"] == [
+        {"text": "$118.92", "locations": page, "value": "118.92", "type": "decimal"},
+        {"text": "10.00", "locations": page},
+    ]
+
+
 def test_normalize_leaf_provenance_flat_page_survives_empty_locations() -> None:
     from dgml_core.grounded import _normalize_leaf_provenance
 
