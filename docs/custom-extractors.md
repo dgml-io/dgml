@@ -273,10 +273,11 @@ leaf dict, a container a dict, a collection a list of entries. Every leaf is:
   - Return only inputs that resolve. An input dgml drops or re-points changes
     `dg:inputs` and leaves the expression as it was.
   - The expression reads each input's typed value, not its text. A field
-    gets its type from the schema. An `evidence` item whose text is not
-    already that value (`$118.92`) carries `value` (`"118.92"`) and `type`
-    (`"decimal"`, an XSD type name with no prefix), written as the chunk's
-    `dg:value` and `xsi:type` exactly as returned.
+    gets its type from the schema. An `evidence` item read as a number or a
+    date carries `type` (`"decimal"`, an XSD type name with no prefix), and
+    `value` (`"118.92"`) when its text is not already that value (`$118.92`).
+    Both are written as the chunk's `xsi:type` and `dg:value` exactly as
+    returned. Without `type` the item is read as a double in arithmetic.
   - It is written only with `dg:method="calculated"`. A value with
     `locations` is printed, and is written with neither.
 
@@ -317,9 +318,9 @@ the tree, not the document you returned. Provide:
   child element is refused), each named by the `dg:inputs` of the value that
   uses it. They go inside `dg:extraction`, outside any value's element. A
   chunk elsewhere in the document is not read as evidence, and a reference to
-  it stays as written. A chunk a `dg:calculation` reads carries `xsi:type`
-  and `dg:value` whenever its text is not already the value (DGML 0.72, §13
-  rule 7).
+  it stays as written. A chunk a `dg:calculation` reads as a number or a date
+  carries `xsi:type`, and `dg:value` whenever its text is not already the
+  value (DGML 0.72, §13 rule 7).
 - Every `xml:id` unique and a valid XML name, so not one that starts with a
   digit. Another is refused as not well formed.
 

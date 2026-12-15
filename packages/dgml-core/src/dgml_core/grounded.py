@@ -1907,10 +1907,18 @@ class _FileExtraction:
         # usage row and stats sidecar still carry what phase 1 did.
         if self.phase1.refusal is not None:
             raise ValuesExtractionFailed(self.phase1.refusal)
-        # Only a custom extractor supplies ``calculation``. The tool schema
-        # has no such key, so one the model added anyway is removed.
+        # Only a custom extractor supplies ``calculation``, or an evidence
+        # item's ``value`` and ``type`` (its chunk's dg:value and xsi:type,
+        # which only a dg:calculation reads). The tool schema has none of
+        # them, so one the model added anyway is removed, not written
+        # unchecked.
         for _path, leaf in walk_all_leaves(phase1_values):
             leaf.pop("calculation", None)
+            evidence = leaf.get("evidence")
+            for item in evidence if isinstance(evidence, list) else []:
+                if isinstance(item, dict):
+                    item.pop("value", None)
+                    item.pop("type", None)
         self._postprocess_values(phase1_values)
         # A value read off the page but returned without locations would be
         # dropped as unverifiable; place it on the first page that prints its
@@ -5149,7 +5157,8 @@ def _normalized_evidence(raw: Any) -> list[dict[str, Any]]:
     An item's string ``value`` and ``type`` are kept: the ``dg:value`` and
     ``xsi:type`` of its chunk, which a ``dg:calculation`` reads in place of
     the text. A custom extractor returns them; phase 1's tool schema has
-    neither."""
+    neither, and ``after_phase1`` removes any the model added before this
+    runs."""
     if not isinstance(raw, list):
         return []
     out: list[dict[str, Any]] = []

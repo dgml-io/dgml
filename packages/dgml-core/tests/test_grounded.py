@@ -3265,6 +3265,46 @@ def test_extract_values_grounds_evidence_into_chunks(workspace: Workspace) -> No
     assert stats["matching"]["matched_phase2"] == 1
 
 
+def test_extract_values_never_writes_an_evidence_type_or_value_the_model_added(
+    workspace: Workspace,
+) -> None:
+    """The values tool schema gives an evidence item ``text`` and
+    ``page_number`` only. A ``type`` or ``value`` the model returns anyway is
+    removed: only a custom extractor supplies a chunk's ``xsi:type`` and
+    ``dg:value``, and dgml would write them unchecked."""
+    fid = "f1aaaaaaaaaa"
+    _seed_file(workspace, fid)
+    _seed_page_text(workspace, fid, page=1)  # "Hello", "world"
+    store = DocSetStore(workspace)
+    ds = store.create(name="Test")
+    store.set_schema(ds.id, _COMPUTED_RNC)
+    store.add_file(ds.id, fid)
+
+    phase1_values = {
+        "word_count": {
+            "text": "2",
+            "value": "2",
+            "method": "calculated",
+            "evidence": [
+                {"text": "Hello world", "page_number": 1, "type": "duration", "value": "P24M"}
+            ],
+        },
+    }
+    config = GroundedConfig(schema_model=DEFAULT_SCHEMA_MODEL, values_model=DEFAULT_VALUES_MODEL)
+    with patch(
+        "litellm.completion",
+        return_value=_tool_call_response("submit_values", {"values": phase1_values}),
+    ):
+        result = extract_values(workspace, ds.id, fid, config=config)
+
+    (item,) = result.values["word_count"]["evidence"]
+    assert set(item) == {"text", "locations"}
+    xml = workspace.blobs.get_blob(result.xml_key).decode("utf-8")
+    chunk = next(line for line in xml.splitlines() if "<dg:chunk xml:id=" in line)
+    assert ">Hello world</dg:chunk>" in chunk
+    assert "xsi:type" not in chunk and "dg:value" not in chunk
+
+
 def test_normalize_leaf_provenance_keeps_only_groundable_evidence() -> None:
     from dgml_core.grounded import _normalize_leaf_provenance
 
