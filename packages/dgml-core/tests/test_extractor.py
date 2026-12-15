@@ -1591,12 +1591,12 @@ def test_a_calculation_is_written_as_the_extractor_returned_it(
     assert dgml_xml_to_values(xml, vocab=vocab) == result.values
 
 
-def test_a_calculation_is_not_changed_when_dgml_drops_an_input(
+def test_a_calculation_is_not_written_when_dgml_drops_an_input(
     workspace: Workspace, fake: str
 ) -> None:
-    """dgml does not check the expression against the inputs it writes: an
-    input that does not resolve is dropped from ``dg:inputs`` (and counted),
-    and the expression is written as returned."""
+    """dgml does not parse the expression, so it cannot tell which inputs it
+    reads: an input that does not resolve is dropped from ``dg:inputs`` (and
+    counted), and the expression, written against both, is left out."""
     fid = "f1aaaaaaaaaa"
     ds_id = _seed(workspace, fid)
     DocSetStore(workspace).set_schema(ds_id, _COMPUTED_RNC)
@@ -1605,7 +1605,8 @@ def test_a_calculation_is_not_changed_when_dgml_drops_an_input(
     result = extract_values(workspace, ds_id, fid, config=_config(fake))
 
     xml = workspace.blobs.get_blob(result.xml_key).decode("utf-8")
-    assert f'dg:inputs="#title" dg:method="calculated" dg:calculation="{expression}"' in xml
+    assert 'dg:inputs="#title" dg:method="calculated">' in xml
+    assert "dg:calculation" not in xml
     assert result.stats["matching"]["dropped_inputs"] == 1
 
 

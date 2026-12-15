@@ -34,7 +34,8 @@ doesn't print it, say how it was produced — ``"method": "calculated" |
 (``"#id; #id"``), ``method`` as ``dg:method``, and an unprinted leaf always
 carries ``dg:value``. A ``calculated`` leaf may also carry ``"calculation"``,
 the XPath 3.1 expression it was computed with (DGML 0.72), which serializes as
-``dg:calculation`` exactly as given. Each referenced element gets a stable ``xml:id`` derived
+``dg:calculation`` exactly as given, or not at all once an input it was
+written against is not written. Each referenced element gets a stable ``xml:id`` derived
 from its path so the ``dg:inputs`` targets resolve within the file. (The tree
 of an extractor's XML output instead keeps the ``dg:inputs`` order and the ids
 that XML had, for a leaf with ``calculation``: see ``SUPPLIED_INPUTS_KEY``.) The 0.7
@@ -272,7 +273,8 @@ def _kept_supplied_inputs(
     as many as the entries name. ``None`` otherwise, and for a malformed
     list: dgml then writes its own order and ids, as for a leaf with no such
     key. An input dgml dropped has already made the expression stale, so
-    there is nothing left to keep it true to."""
+    there is nothing left to keep it true to, and ``dg:calculation`` is not
+    written (:func:`_calculation_reads_what_is_written`)."""
     if not _writes_calculation(value):
         return None
     raw = value.get(SUPPLIED_INPUTS_KEY)
@@ -296,6 +298,39 @@ def _kept_supplied_inputs(
     return kept
 
 
+def _calculation_reads_what_is_written(
+    value: dict[str, Any], written: Sequence[str], kept: Sequence[_SuppliedRef] | None
+) -> bool:
+    """True when *value*'s expression still reads the inputs it was written
+    against, given *written*, the ``#id`` references its ``dg:inputs`` gets.
+
+    The expression names its inputs by position (``$in[n]``) and by id
+    (``$<xml:id>``), and dgml does not parse it, so anything that changed
+    either leaves it out of the file rather than write one that may be stale:
+
+    * a leaf with ``SUPPLIED_INPUTS_KEY`` (an XML output): its list is not
+      *kept* (:func:`_kept_supplied_inputs`), or an input is written under
+      another id than the one the list gives it (:func:`_collect_ref_ids`);
+    * a leaf without it (the values form): an ``inputs`` entry or an
+      ``evidence`` item is not written."""
+    if SUPPLIED_INPUTS_KEY in value:
+        return kept is not None and list(written) == [f"#{ref.xml_id}" for ref in kept]
+    held = sum(
+        len(entries)
+        for key in ("inputs", "evidence")
+        if isinstance(entries := value.get(key), list)
+    )
+    return held == len(written)
+
+
+def _forget_calculation(leaf: dict[str, Any]) -> None:
+    """Remove *leaf*'s ``calculation``, in place: an entry was just taken out
+    of its ``inputs``. The entries left all resolve, so the writer could no
+    longer tell (:func:`_calculation_reads_what_is_written`) that ``$in[n]``
+    now counts other inputs than the expression was written against."""
+    leaf.pop("calculation", None)
+
+
 def _in_supplied_order(
     fields: Sequence[_T], chunks: Sequence[_T], kept: Sequence[_SuppliedRef]
 ) -> list[_T]:
@@ -317,8 +352,9 @@ def _collect_ref_ids(values: dict[str, Any], reserved: Collection[str] = ()) -> 
 
     A supplied id is not kept when it is not an NCName, is in *reserved* (the
     ids the rest of the file holds), or was already kept for another element.
-    That input gets dgml's id, and a variable naming the supplied one no
-    longer resolves.
+    That input gets dgml's id. A variable naming the supplied one would no
+    longer resolve, so the leaf's ``dg:calculation`` is not written
+    (:func:`_calculation_reads_what_is_written`).
 
     The exception is a chunk two leaves name: evidence is held per leaf, so
     the extractor's one ``dg:chunk`` arrives as an item on each. Where a
@@ -620,6 +656,8 @@ def verify_input_citations(values: dict[str, Any]) -> CitationResult:
                 continue
             kept.append(path_to_str(target))
             repaired += moved
+        if len(kept) < len(refs):
+            _forget_calculation(leaf)
         if kept:
             leaf["inputs"] = kept
         else:
@@ -884,6 +922,8 @@ def _remap_inputs(
                 dropped += 1
             else:
                 kept_refs.append(path_to_str(moved))
+        if len(kept_refs) < len(refs):
+            _forget_calculation(leaf)
         if kept_refs:
             leaf["inputs"] = kept_refs
         else:
@@ -1260,7 +1300,9 @@ def _set_unprinted_attrs(
 
     A leaf's ``calculation`` is written as ``dg:calculation`` (DGML 0.72),
     exactly as given, only when ``dg:method="calculated"`` is written: the
-    attribute is not allowed without it.
+    attribute is not allowed without it. It is left out when an input it was
+    written against is not written, or is written under another id
+    (:func:`_calculation_reads_what_is_written`).
 
     ``dg:inputs`` lists the resolved ``inputs``, then the evidence chunks. A
     leaf that keeps its supplied list (:func:`_kept_supplied_inputs`) lists
@@ -1298,6 +1340,7 @@ def _set_unprinted_attrs(
 
     method = value.get("method")
     inputs: list[str] = []
+    kept: list[_SuppliedRef] | None = None
     if method != ValueMethod.DEFAULTED:
         fields, chunks = _resolved_inputs(value, ids), evidence_refs or []
         kept = _kept_supplied_inputs(value, len(fields), len(chunks))
@@ -1306,7 +1349,11 @@ def _set_unprinted_attrs(
         el.set(INPUTS_ATTR, format_refs(inputs))
     if method == ValueMethod.DEFAULTED or (method in METHODS and inputs):
         el.set(METHOD_ATTR, method)
-    if inputs and _writes_calculation(value):
+    if (
+        inputs
+        and _writes_calculation(value)
+        and _calculation_reads_what_is_written(value, inputs, kept)
+    ):
         el.set(CALCULATION_ATTR, value["calculation"])
 
 

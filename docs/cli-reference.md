@@ -1969,7 +1969,10 @@ expression it was computed with. `$in` is the sequence of its inputs, in
 - Extraction writes `dg:calculation` only when a
   [custom extractor](custom-extractors.md) returns the key. dgml's own
   pipeline never produces one.
-- It is written only on an element that carries `dg:method="calculated"`.
+- It is written only on an element that carries `dg:method="calculated"`,
+  and only while every input the expression was written against is written
+  too. Where dgml drops one, or cannot keep an input's `xml:id`, the value is
+  written without `dg:calculation`.
 - The expression reads each input's typed value, so an `evidence` item may
   carry `value` and `type`: the `dg:value` and `xsi:type` of its `dg:chunk`
   (`{"text": "$118.92", "locations": [...], "value": "118.92", "type":

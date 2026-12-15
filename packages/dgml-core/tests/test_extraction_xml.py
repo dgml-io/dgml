@@ -521,6 +521,34 @@ def test_calculation_is_written_only_with_the_calculated_method() -> None:
     assert "dg:calculation" not in xml_with({"calculation": "  "})
 
 
+def test_calculation_is_not_written_once_an_input_is_not() -> None:
+    """The values form: the expression is written while every ``inputs``
+    entry and every ``evidence`` item is. With one left out, ``$in[n]`` would
+    count other inputs than the expression was written against, and dgml does
+    not parse it to see whether that matters."""
+    vocab = parse_rnc(_INVOICE_RNC)
+    boxed = {"text": "5", "locations": [{"page_number": 1, "bounding_box": [1, 1, 2, 2]}]}
+
+    def total_line(change: Any) -> str:
+        values = _invoice_values()
+        invoice = values["Invoice"]
+        assert isinstance(invoice, dict)
+        invoice["InvoiceTotal"]["calculation"] = "sum($in)"
+        change(invoice["InvoiceTotal"])
+        xml = standalone_extraction_doc(values, vocab=vocab)
+        return next(line for line in xml.splitlines() if "<docset:InvoiceTotal" in line)
+
+    assert 'dg:calculation="sum($in)"' in total_line(lambda total: None)
+    assert 'dg:calculation="sum($in)"' in total_line(lambda t: t.__setitem__("evidence", [boxed]))
+    for change in (
+        lambda t: t["inputs"].append("Invoice.Bogus"),  # names nothing
+        lambda t: t["inputs"].append(3),  # not a path
+        lambda t: t.__setitem__("evidence", [boxed, {"text": "5"}]),  # an item with no box
+    ):
+        line = total_line(change)
+        assert 'dg:method="calculated"' in line and "dg:calculation" not in line
+
+
 # ── the dg:inputs an extractor's XML supplied (order and xml:ids) ────────────
 
 _TOTAL_RNC = """\
@@ -600,6 +628,9 @@ def test_supplied_inputs_are_kept_only_when_asked_and_only_with_a_calculation() 
     # A reference to nothing in the file is not written back, so no list is kept.
     dangling = _SUPPLIED_XML.replace("#n1; #q1; #p1", "#n1; #q1; #gone")
     assert SUPPLIED_INPUTS_KEY not in _supplied_tree(dangling)["Total"]
+    # The expression was written against all three, so it is not written either.
+    written = _total_line(standalone_extraction_doc(_supplied_tree(dangling), vocab=vocab))
+    assert 'dg:method="calculated"' in written and "dg:calculation" not in written
 
 
 def test_a_kept_list_writes_the_supplied_order_and_ids() -> None:
@@ -639,14 +670,18 @@ def test_a_kept_list_writes_the_supplied_order_and_ids() -> None:
 def test_a_supplied_list_is_not_kept_once_it_no_longer_matches_the_inputs(change: Any) -> None:
     """With an input gone the expression is stale whatever dgml writes, and
     the entries no longer line up with what is left: dgml writes its own
-    order and ids, as for a leaf with no list."""
+    order and ids, as for a leaf with no list, and leaves the expression out."""
     vocab = parse_rnc(_TOTAL_RNC)
     tree = _supplied_tree()
     change(tree["Total"])
     with_list = standalone_extraction_doc(tree, vocab=vocab)
+    assert "dg:calculation" not in with_list and "q1" not in with_list
+    assert 'xml:id="qty"' in with_list and 'dg:method="calculated"' in _total_line(with_list)
+    assert provenance_issues(with_list) == []
+    # Otherwise the file is the one a leaf with no list gets.
     clear_supplied_inputs(tree)
-    assert with_list == standalone_extraction_doc(tree, vocab=vocab)
-    assert "q1" not in with_list.replace("$q1", "") and 'xml:id="qty"' in with_list
+    without = standalone_extraction_doc(tree, vocab=vocab)
+    assert with_list == without.replace(' dg:calculation="$in[1] + $q1 * $p1"', "")
 
 
 def test_a_supplied_list_is_not_kept_when_the_calculation_is_not_written() -> None:
@@ -660,7 +695,8 @@ def test_a_supplied_list_is_not_kept_when_the_calculation_is_not_written() -> No
 
 def test_a_supplied_id_is_not_kept_where_it_would_repeat_or_is_not_a_name() -> None:
     """Every ``xml:id`` in the file stays unique and referenceable. An input
-    whose supplied id cannot be written gets dgml's; the others keep theirs."""
+    whose supplied id cannot be written gets dgml's; the others keep theirs.
+    The expression may name the id that was lost, so it is not written."""
     vocab = parse_rnc(_TOTAL_RNC)
 
     def written(qty_id: str, price_id: str = "p1") -> str:
@@ -673,11 +709,13 @@ def test_a_supplied_id_is_not_kept_where_it_would_repeat_or_is_not_a_name() -> N
         return _total_line(xml)
 
     # Not an NCName: it could be neither a reference nor a variable name.
-    assert 'dg:inputs="#n1; #qty; #p1"' in written("1 q")
+    assert 'dg:inputs="#n1; #qty; #p1" dg:method="calculated">' in written("1 q")
     # One id supplied for two inputs: the first keeps it.
-    assert 'dg:inputs="#n1; #q1; #price"' in written("q1", "q1")
-    # Each other's dgml id: still unique, so both are kept.
-    assert 'dg:inputs="#n1; #price; #qty"' in written("price", "qty")
+    assert 'dg:inputs="#n1; #q1; #price" dg:method="calculated">' in written("q1", "q1")
+    # Each other's dgml id: still unique, so both are kept, and so is the expression.
+    assert 'dg:inputs="#n1; #price; #qty" dg:method="calculated" dg:calculation=' in written(
+        "price", "qty"
+    )
 
 
 def test_a_kept_supplied_id_is_never_given_to_another_element() -> None:
@@ -706,8 +744,9 @@ def test_a_kept_supplied_id_is_never_given_to_another_element() -> None:
 
 def test_an_input_that_loses_its_id_does_not_take_another_inputs() -> None:
     """full-extraction: the tree holds Price's supplied id, so Price gets
-    dgml's, "price". Qty was supplied as "price" and keeps it: ``$price``
-    still names Qty, and Price is written under a suffixed id."""
+    dgml's, "price". Qty was supplied as "price" and keeps it, and Price is
+    written under a suffixed id: ``$price`` could never come to name Price.
+    With Price's own id gone the expression is not written."""
     vocab = parse_rnc(_TOTAL_RNC)
     tree = _supplied_tree()
     tree["Total"][SUPPLIED_INPUTS_KEY][1]["id"] = "price"
@@ -717,7 +756,7 @@ def test_an_input_that_loses_its_id_does_not_take_another_inputs() -> None:
         '<docset:Body xml:id="p1">the document tree</docset:Body></dg:chunk>'
     )
     xml = embed_extraction_into(core, tree, vocab=vocab)
-    assert 'dg:inputs="#n1; #price; #price--2"' in _total_line(xml)
+    assert 'dg:inputs="#n1; #price; #price--2" dg:method="calculated">' in _total_line(xml)
     qty, price = (
         next(line for line in xml.splitlines() if f"<docset:{name}" in line)
         for name in ("Qty", "Price")
@@ -784,6 +823,8 @@ def test_a_chunk_is_shared_only_where_it_is_the_same_chunk(change: Any) -> None:
     assert 'dg:inputs="#n1; #q1; #p1"' in _total_line(xml)
     assert xml.count('xml:id="n1"') == 1
     assert '<dg:chunk xml:id="tax--in-0"' in xml and 'dg:inputs="#tax--in-0"' in xml
+    # ``$n1`` would read the total's chunk, not this one: the expression is left out.
+    assert "$n1 div 10" not in xml and "dg:calculation" in _total_line(xml)
     assert provenance_issues(xml) == []
 
 
@@ -847,7 +888,8 @@ def test_a_chunks_type_is_written_with_no_prefix() -> None:
 
 
 def test_a_supplied_id_the_document_tree_holds_is_not_kept() -> None:
-    """full-extraction: the generated tree's ids are taken already."""
+    """full-extraction: the generated tree's ids are taken already. ``$q1``
+    would name an element of that tree, so the expression is not written."""
     vocab = parse_rnc(_TOTAL_RNC)
     core = (
         '<dg:chunk xmlns:dg="http://dgml.io/ns/dg#" '
@@ -855,7 +897,7 @@ def test_a_supplied_id_the_document_tree_holds_is_not_kept() -> None:
         '<docset:Body xml:id="q1">the document tree</docset:Body></dg:chunk>'
     )
     xml = embed_extraction_into(core, _supplied_tree(), vocab=vocab)
-    assert 'dg:inputs="#n1; #qty; #p1"' in _total_line(xml)
+    assert 'dg:inputs="#n1; #qty; #p1" dg:method="calculated">' in _total_line(xml)
     assert xml.count('xml:id="q1"') == 1 and xml.count('xml:id="qty"') == 1
 
 
@@ -1193,6 +1235,19 @@ def test_citation_matching_nothing_is_dropped() -> None:
     assert inputs == ["Items[3].Amount"] and counts == (0, 1)
 
 
+def test_a_dropped_citation_takes_the_calculation_with_it() -> None:
+    """``$in[n]`` counts the inputs as the extractor listed them. A repaired
+    input is the one that was meant, so the expression stays."""
+    values = _bill()
+    values["Tax"].update(inputs=["Items[2].Amount=$58.20"], calculation="$in[1]")
+    assert verify_input_citations(values) == (1, 0)
+    assert values["Tax"]["calculation"] == "$in[1]"
+
+    values["Tax"]["inputs"] = ["Items[3].Amount=99.99", "Items[3].Amount=58.20"]
+    assert verify_input_citations(values) == (0, 1)
+    assert "calculation" not in values["Tax"] and values["Tax"]["inputs"] == ["Items[3].Amount"]
+
+
 def test_uncited_and_non_leaf_inputs_are_kept() -> None:
     """No citation: nothing to check. A whole row can't be compared to text,
     so it is kept with the citation stripped."""
@@ -1269,6 +1324,39 @@ def test_unboxed_printed_value_is_dropped_and_later_inputs_reindexed() -> None:
     assert [i["Amount"]["text"] for i in values["Items"]] == ["1.00", "3.00"]
     # Items[2] is now Items[1]; the input naming the dropped row is gone.
     assert values["Total"]["inputs"] == ["Items[0].Amount", "Items[1].Amount"]
+
+
+def test_a_value_that_loses_an_input_loses_its_calculation() -> None:
+    """The inputs left all resolve, so the writer could not tell that
+    ``$in[2]`` now counts another input: the expression goes with the input.
+    Re-indexing alone changes no input, and keeps it."""
+    values: dict[str, Any] = {
+        "Items": [
+            {"Amount": {"text": "1.00", "locations": _BOX}},
+            {"Amount": {"text": "2.00", "locations": _NO_BOX}},
+            {"Amount": {"text": "3.00", "locations": _BOX}},
+        ],
+        "Total": {
+            "text": "6.00",
+            "method": "calculated",
+            "inputs": ["Items[0].Amount", "Items[1].Amount", "Items[2].Amount"],
+            "calculation": "$in[1] + $in[2] + $in[3]",
+        },
+        "Last": {
+            "text": "3.00",
+            "method": "calculated",
+            "inputs": ["Items[2].Amount"],
+            "calculation": "$in[1]",
+        },
+    }
+    assert drop_unboxed_values(values).inputs == 1
+    assert "calculation" not in values["Total"] and len(values["Total"]["inputs"]) == 2
+    assert values["Last"] == {
+        "text": "3.00",
+        "method": "calculated",
+        "inputs": ["Items[1].Amount"],
+        "calculation": "$in[1]",
+    }
 
 
 def test_unboxed_partly_printed_value_is_dropped_not_read_as_inferred() -> None:

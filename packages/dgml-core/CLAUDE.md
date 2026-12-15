@@ -190,7 +190,13 @@ A `dg:calculation` counts on both (`$in[n]`, `$<xml:id>`), so for a leaf with
 one `output_values` also records the `dg:inputs` as written, under
 `SUPPLIED_INPUTS_KEY` (`dg_refs.py`). The writer keeps that order and those ids
 while every input is still there (`_kept_supplied_inputs`, `_collect_ref_ids`)
-and otherwise writes its own, as for a tree with no such key. Evidence is held
+and otherwise writes its own, as for a tree with no such key. dgml does not
+parse the expression, so it never writes one whose inputs changed under it:
+`dg:calculation` is left out when the list is not kept, when an input lost its
+supplied id, and, for a leaf with no list (the values form), when an `inputs`
+entry or `evidence` item is not written (`_calculation_reads_what_is_written`;
+an input removed from the tree earlier takes `calculation` with it,
+`_forget_calculation`). Evidence is held
 per leaf, so a chunk two such leaves name arrives as an item on each: the
 writer emits it once, under the supplied id, and both reference it
 (`_RefIds.shared`). An expression reads an input's typed value, not its text,

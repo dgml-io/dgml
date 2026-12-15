@@ -268,10 +268,13 @@ leaf dict, a container a dict, a collection a list of entries. Every leaf is:
   - `$in` is the sequence of what the value used, in `dg:inputs` order: its
     `inputs` in the order returned, then its `evidence` items in the order
     returned. Refer to them as `$in[1]`, `$in[2]`, and so on.
-  - dgml writes the expression as returned. It does not evaluate it or check
-    it against `dg:inputs`.
-  - Return only inputs that resolve. An input dgml drops or re-points changes
-    `dg:inputs` and leaves the expression as it was.
+  - dgml writes the expression as returned. It does not evaluate or parse it.
+  - Return only inputs that resolve. dgml cannot tell which inputs the
+    expression reads, so when it drops one (an input that names nothing, a
+    value it dropped, an `evidence` item with no box) it leaves
+    `dg:calculation` out for that value. The value, its other inputs and
+    `dg:method="calculated"` are still written, and the drop is counted in
+    `dropped_inputs`. An input dgml re-points keeps the expression.
   - The expression reads each input's typed value, not its text. A field
     gets its type from the schema. An `evidence` item read as a number or a
     date carries `type` (`"decimal"`, an XSD type name with no prefix), and
@@ -328,7 +331,7 @@ the tree, not the document you returned. Provide:
 | --- | --- |
 | Text, `dg:value`, `dg:origin`, `dg:method` | Kept, after the checks below. |
 | `dg:inputs` | Kept: a reference to a field becomes its path, one to a `dg:chunk` becomes `evidence`, and both are written again, fields first and then chunks. A reference to an id the document lacks stays as written. |
-| `dg:calculation` | Kept as written, on a value with `dg:method="calculated"` and no `dg:origin`. On any other value the output is refused. |
+| `dg:calculation` | Kept as written, on a value with `dg:method="calculated"` and no `dg:origin`, while every input it was written against is kept (see below). On any other value the output is refused. |
 | `xsi:type` on a field | Not read. dgml writes the type the docset's schema declares for the field, or the one it detects in the text. |
 | `dg:value` and `xsi:type` on a `dg:chunk` | Kept as written: no schema declares a chunk's type. The type is written with no prefix, so `xs:decimal` becomes `decimal` when `xs` is bound to XML Schema. A type under any other prefix is left out. |
 | `xml:id` | Not kept. dgml gives the elements a `dg:inputs` names ids it derives from their paths. |
@@ -342,9 +345,11 @@ ids of its inputs (`$<xml:id>`), so dgml writes both as you gave them:
 - This holds while dgml writes every one of its inputs. When dgml drops one (a
   reference that names nothing in the document, or a value or chunk that is
   dropped), it writes the rest fields first and with its own ids, and leaves
-  the expression as it was.
+  `dg:calculation` out: `$in[2]` and `$<xml:id>` would no longer name what
+  they did. The value keeps `dg:method="calculated"`.
 - An id is unique in the file dgml writes. An input whose id the file's
-  generated document tree already holds gets dgml's id.
+  generated document tree already holds gets dgml's id, and the value's
+  `dg:calculation` is left out for the same reason.
 - An id of yours that is kept always names the input you gave it to. Where it
   is also the id dgml derives for another element, that element's id gets a
   suffix (`vendor--2`).
