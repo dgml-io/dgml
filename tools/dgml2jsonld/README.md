@@ -71,7 +71,9 @@ link objects instead:
 If an element carries `dg:inputs` (DGML 0.71: the elements its `dg:value`
 used), it becomes a list of ids on the element, in order — a list even for one
 input: `{ "dg:inputs": [{"@id": "#ln1-qty"}, {"@id": "#ln1-price"}] }`.
-`dg:method` (`calculated`, `inferred`, `defaulted`) stays a plain attribute.
+`dg:method` (`calculated`, `inferred`, `defaulted`) stays a plain attribute,
+and so does `dg:calculation` (DGML 0.72: the XPath 3.1 expression a calculated
+value was computed with).
 
 A DGML 0.7 element with `dg:origin="computed"` is exported in its 0.71 reading:
 the `"computed"` origin is dropped (it is not a location), and its `dg:href`

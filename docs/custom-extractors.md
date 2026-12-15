@@ -262,6 +262,27 @@ leaf dict, a container a dict, a collection a list of entries. Every leaf is:
   (`"LineItems[2].Amount=$27.05"`) or `evidence` listing printed text used
   (`{"text": ..., "locations": [...]}`), or `defaulted` with nothing else.
   A value printed in part carries both `locations` and `inputs`.
+- A `calculated` value may carry `calculation`: the XPath 3.1 expression that
+  computes its `value` from what it used, written as `dg:calculation`
+  (DGML 0.72).
+  - `$in` is the sequence of what the value used, in `dg:inputs` order: its
+    `inputs` in the order returned, then its `evidence` items in the order
+    returned. Refer to them as `$in[1]`, `$in[2]`, and so on.
+  - dgml writes the expression as returned. It does not evaluate or parse it.
+  - Return only inputs that resolve. dgml cannot tell which inputs the
+    expression reads, so when it drops one (an input that names nothing, a
+    value it dropped, an `evidence` item with no box) it leaves
+    `dg:calculation` out for that value. The value, its other inputs and
+    `dg:method="calculated"` are still written, and the drop is counted in
+    `dropped_inputs`. An input dgml re-points keeps the expression.
+  - The expression reads each input's typed value, not its text. A field
+    gets its type from the schema. An `evidence` item read as a number or a
+    date carries `type` (`"decimal"`, an XSD type name with no prefix), and
+    `value` (`"118.92"`) when its text is not already that value (`$118.92`).
+    Both are written as the chunk's `xsi:type` and `dg:value` exactly as
+    returned. Without `type` the item is read as a double in arithmetic.
+  - It is written only with `dg:method="calculated"`. A value with
+    `locations` is printed, and is written with neither.
 
 `usage` is the extractor's cost and token totals in the `usage.jsonl` keys
 (`cost_usd`, `prompt_tokens`, `completion_tokens`, `total_tokens`,
@@ -300,20 +321,46 @@ the tree, not the document you returned. Provide:
   child element is refused), each named by the `dg:inputs` of the value that
   uses it. They go inside `dg:extraction`, outside any value's element. A
   chunk elsewhere in the document is not read as evidence, and a reference to
-  it stays as written.
+  it stays as written. A chunk a `dg:calculation` reads as a number or a date
+  carries `xsi:type`, and `dg:value` whenever its text is not already the
+  value (DGML 0.72, §13 rule 7).
 - Every `xml:id` unique and a valid XML name, so not one that starts with a
   digit. Another is refused as not well formed.
 
 | In your XML | In the DGML dgml writes |
 | --- | --- |
 | Text, `dg:value`, `dg:origin`, `dg:method` | Kept, after the checks below. |
-| `dg:inputs` | Kept: a reference to a field becomes its path, one to a `dg:chunk` becomes `evidence`, and both are written again. A reference to an id the document lacks stays as written. |
-| `xsi:type` | Not read. dgml writes the type the docset's schema declares for the field, or the one it detects in the text. |
+| `dg:inputs` | Kept: a reference to a field becomes its path, one to a `dg:chunk` becomes `evidence`, and both are written again, fields first and then chunks. A reference to an id the document lacks stays as written. |
+| `dg:calculation` | Kept as written, on a value with `dg:method="calculated"` and no `dg:origin`, while every input it was written against is kept (see below). On any other value the output is refused. |
+| `xsi:type` on a field | Not read. dgml writes the type the docset's schema declares for the field, or the one it detects in the text. |
+| `dg:value` and `xsi:type` on a `dg:chunk` | Kept as written: no schema declares a chunk's type. The type is written with no prefix, so `xs:decimal` becomes `decimal` when `xs` is bound to XML Schema. A type under any other prefix is left out. |
 | `xml:id` | Not kept. dgml gives the elements a `dg:inputs` names ids it derives from their paths. |
+
+A value with `dg:calculation` is the exception to the `dg:inputs` and `xml:id`
+rows. Its expression counts on the order of `dg:inputs` (`$in[1]`) and on the
+ids of its inputs (`$<xml:id>`), so dgml writes both as you gave them:
+
+- Its `dg:inputs` keeps your order, with fields and chunks in any order.
+- The fields and chunks it names keep your `xml:id`.
+- This holds while dgml writes every one of its inputs. When dgml drops one (a
+  reference that names nothing in the document, or a value or chunk that is
+  dropped), it writes the rest fields first and with its own ids, and leaves
+  `dg:calculation` out: `$in[2]` and `$<xml:id>` would no longer name what
+  they did. The value keeps `dg:method="calculated"`.
+- An id is unique in the file dgml writes. An input whose id the file's
+  generated document tree already holds gets dgml's id, and the value's
+  `dg:calculation` is left out for the same reason.
+- An id of yours that is kept always names the input you gave it to. Where it
+  is also the id dgml derives for another element, that element's id gets a
+  suffix (`vendor--2`).
+- A chunk that two values with `dg:calculation` name is written once, under
+  your id, and both `dg:inputs` reference it. A value without
+  `dg:calculation` that names the same chunk gets its own copy, under dgml's
+  id.
 
 Beyond the refusals above, dgml reads from `dg:extraction` only what the
 conversion recognises: the schema's elements, their text and the attributes in
-the table. Anything else is ignored with no error, where the values form would
+the table above. Anything else is ignored with no error, where the values form would
 refuse it, so check the values written and `dropped_unboxed` while you develop
 an extractor. In particular:
 
@@ -344,7 +391,10 @@ The output is validated before anything else touches it; a failure is
    tree, or roots set to `null`, is a legal "nothing found".
 3. Each leaf: `text` is a string; `value`, if present, a string; `method` one
    of `calculated`, `inferred`, `defaulted`; `inputs` a non-empty list of
-   non-empty strings; `evidence` a list of `{text, locations}`.
+   non-empty strings; `evidence` a list of `{text, locations}`, where an
+   item's `value`, if present, is a string and its `type` an XSD type name
+   with no prefix; `calculation`, if present, a non-empty string on a leaf
+   whose `method` is `calculated`.
 4. Each location: `page_number` in `1..page_count`; `bounding_box` four
    integers with `left < right` and `top < bottom`, inside the page's pixel
    size when it is known.

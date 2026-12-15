@@ -245,6 +245,26 @@ def test_inputs_export_as_a_list_of_ids() -> None:
     assert start["attributes"]["dg:origin"] == "2 410 980 520 1025"
 
 
+def test_calculation_stays_a_plain_attribute() -> None:
+    """dg:calculation (DGML 0.72) is exported under attributes, as written
+    (spec Appendix A.2)."""
+    result = parse("""\
+        <dg:chunk xmlns:dg="http://dgml.io/ns/dg#"
+                  xmlns:docset="http://dgml.io/x/y#">
+          <docset:InvoiceTotal dg:value="349.85"
+              dg:inputs="#ln1-qty; #ln1-price"
+              dg:method="calculated"
+              dg:calculation="$ln1-qty * $ln1-price">$349.85</docset:InvoiceTotal>
+        </dg:chunk>
+    """)
+    (total,) = result["@graph"][0]["children"]
+    assert total["attributes"] == {
+        "dg:value": "349.85",
+        "dg:method": "calculated",
+        "dg:calculation": "$ln1-qty * $ln1-price",
+    }
+
+
 def test_legacy_computed_element_reads_as_inputs() -> None:
     """A 0.7 dg:origin="computed" element exports in its 0.71 reading: no
     origin, its dg:href targets as dg:inputs, no computedFrom link (spec

@@ -27,6 +27,10 @@ Provenance in 0.71 is three attributes, each answering one question:
 * ``dg:method`` — how a value the page doesn't print was produced
   (``calculated``, ``inferred`` or ``defaulted``).
 
+DGML 0.72 adds ``dg:calculation``: the XPath 3.1 expression a ``calculated``
+value was computed with from its ``dg:inputs``. It is carried as written and
+never evaluated here.
+
 :func:`effective_inputs` and :func:`effective_method` apply the reading rules
 in one place, including the 0.7 fallback: an element with
 ``dg:origin="computed"`` ignores that origin and reads its ``dg:href``
@@ -49,6 +53,7 @@ DG_NS = "http://dgml.io/ns/dg#"
 ORIGIN_ATTR = f"{{{DG_NS}}}origin"
 INPUTS_ATTR = f"{{{DG_NS}}}inputs"
 METHOD_ATTR = f"{{{DG_NS}}}method"
+CALCULATION_ATTR = f"{{{DG_NS}}}calculation"
 HREF_ATTR = f"{{{DG_NS}}}href"
 VALUE_ATTR = f"{{{DG_NS}}}value"
 
@@ -72,6 +77,15 @@ class ValueMethod(StrEnum):
 #: METHODS`` is a plain equality scan that is safe for any model-returned
 #: value, hashable or not.
 METHODS: tuple[ValueMethod, ...] = tuple(ValueMethod)
+
+#: A leaf key of dgml's own, not part of the values shape: the ``dg:inputs`` an
+#: extractor's XML gave a value that carries ``dg:calculation``, as a list of
+#: ``{"id": <xml:id>, "evidence": <bool>}`` in the order written (``evidence``
+#: true for a ``dg:chunk``). The expression counts on that order (``$in[n]``)
+#: and on those ids (``$<xml:id>``), so the writer keeps both while every input
+#: is still there. Set by ``root_to_values(keep_supplied_inputs=True)``, held
+#: in the batch job's record, and removed before the values are returned.
+SUPPLIED_INPUTS_KEY = "supplied_inputs"
 
 # The 0.7 reserved ``dg:origin`` value for a value the page doesn't print.
 # Retired in 0.71: never written, only recognized when reading old files.

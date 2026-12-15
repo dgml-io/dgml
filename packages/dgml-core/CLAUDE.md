@@ -182,7 +182,29 @@ malformed `dg:origin` box or a child element in a value or evidence chunk is
 refused too. Anything else the conversion does not recognise is still ignored
 silently, and the docs say so: add a refusal only for a likely mistake. `take_output` converts once, holds the tree on the run
 (`extractor_values`), and the job record is written from it: a record holds
-`values` only. See
+`values` only.
+
+dgml writes its own XML from that tree, and the tree's `inputs` and `evidence`
+lists hold neither the order of an XML output's `dg:inputs` nor any `xml:id`.
+A `dg:calculation` counts on both (`$in[n]`, `$<xml:id>`), so for a leaf with
+one `output_values` also records the `dg:inputs` as written, under
+`SUPPLIED_INPUTS_KEY` (`dg_refs.py`). The writer keeps that order and those ids
+while every input is still there (`_kept_supplied_inputs`, `_collect_ref_ids`)
+and otherwise writes its own, as for a tree with no such key. dgml does not
+parse the expression, so it never writes one whose inputs changed under it:
+`dg:calculation` is left out when the list is not kept, when an input lost its
+supplied id, and, for a leaf with no list (the values form), when an `inputs`
+entry or `evidence` item is not written (`_calculation_reads_what_is_written`;
+an input removed from the tree earlier takes `calculation` with it,
+`_forget_calculation`). Evidence is held
+per leaf, so a chunk two such leaves name arrives as an item on each: the
+writer emits it once, under the supplied id, and both reference it
+(`_RefIds.shared`). An expression reads an input's typed value, not its text,
+so an evidence item also carries its chunk's `dg:value` and `xsi:type` as
+`value` and `type`, written back as given. The key is
+dgml's, not part of the values shape: validation checks only its form, the job
+record carries it so a replay writes the same file, `finish` removes it from
+the values returned, and a file read (`dgml_xml_to_values`) never sets it. See
 [docs/custom-extractors.md](../../docs/custom-extractors.md).
 
 ## PDF engines

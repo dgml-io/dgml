@@ -867,6 +867,34 @@ def test_dialect_leaf_with_inputs_and_method_is_a_leaf() -> None:
     assert (tag.name, tag.kind, tag.value_type) == ("PeriodMonths", "field", "integer")
 
 
+def test_dialect_leaf_listing_calculation_is_a_leaf() -> None:
+    """A leaf schema that lists ``calculation`` (DGML 0.72) is one extracted
+    value, not a container with a ``calculation`` field."""
+    from dgml_core.extraction_schema import json_schema_to_vocabulary
+
+    schema = {
+        "type": "object",
+        "properties": {
+            "total": {
+                "title": "Total",
+                "type": "object",
+                "properties": {
+                    "text": {"type": "string"},
+                    "value": {"type": "number"},
+                    "inputs": {"type": "array", "items": {"type": "string"}},
+                    "method": {"type": "string"},
+                    "calculation": {"type": "string"},
+                },
+                "required": ["text"],
+            }
+        },
+    }
+    vocab = json_schema_to_vocabulary(schema, namespace_uri="urn:x")
+    (tag,) = vocab.roots
+    assert (tag.name, tag.kind, tag.value_type) == ("Total", "field", "decimal")
+    assert tag.children == []
+
+
 def test_standard_dialect_schema_ingests() -> None:
     from dgml_core.extraction_schema import json_schema_to_vocabulary
 

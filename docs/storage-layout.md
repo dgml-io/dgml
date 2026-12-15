@@ -1345,7 +1345,9 @@ things under its root `dg:chunk`:
   is a recognizable typed value, and its provenance (DGML 0.71): `dg:origin`
   boxes for its printed text, `dg:inputs` naming the elements the value used,
   and `dg:method` (`calculated` | `inferred` | `defaulted`) on a value the
-  page doesn't print. Printed text a value used that no schema field extracts
+  page doesn't print. A `calculated` value may also carry `dg:calculation`
+  (DGML 0.72), the XPath 3.1 expression it was computed with, when a custom
+  extractor returned one. Printed text a value used that no schema field extracts
   is an anonymous `<dg:chunk xml:id dg:origin>` next to the field. A 0.7
   `dg:origin="computed"` element still reads, with its `dg:href` targets as
   its inputs:
@@ -1367,7 +1369,7 @@ When `generate` ran first, `extract` adds the `dg:extraction` element alongside
 the tree (`full-extraction`); otherwise it writes a minimal `dg:chunk` holding
 only the `dg:extraction` element (`extraction`). `dgml extraction get-values`
 projects the `dg:extraction` element back to values-shape JSON
-(`{tag: {text, value?, locations?, inputs?, evidence?, method?}}`). Placing this file in the pair directory
+(`{tag: {text, value?, locations?, inputs?, evidence?, method?, calculation?}}`). Placing this file in the pair directory
 (rather than at the docset root) makes the artifact path deterministic
 and unique per file, which is what file attestation
 ([packages/dgml/src/dgml/file_attestation.py](../packages/dgml/src/dgml/file_attestation.py))

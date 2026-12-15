@@ -100,6 +100,7 @@ from .extraction_schema import (
 from .extraction_xml import (
     check_derivations,
     check_invariants,
+    clear_supplied_inputs,
     count_dropped_inputs,
     count_unnormalized_enum_values,
     drop_unboxed_values,
@@ -1906,6 +1907,18 @@ class _FileExtraction:
         # usage row and stats sidecar still carry what phase 1 did.
         if self.phase1.refusal is not None:
             raise ValuesExtractionFailed(self.phase1.refusal)
+        # Only a custom extractor supplies ``calculation``, or an evidence
+        # item's ``value`` and ``type`` (its chunk's dg:value and xsi:type,
+        # which only a dg:calculation reads). The tool schema has none of
+        # them, so one the model added anyway is removed, not written
+        # unchecked.
+        for _path, leaf in walk_all_leaves(phase1_values):
+            leaf.pop("calculation", None)
+            evidence = leaf.get("evidence")
+            for item in evidence if isinstance(evidence, list) else []:
+                if isinstance(item, dict):
+                    item.pop("value", None)
+                    item.pop("type", None)
         self._postprocess_values(phase1_values)
         # A value read off the page but returned without locations would be
         # dropped as unverifiable; place it on the first page that prints its
@@ -2153,6 +2166,9 @@ class _FileExtraction:
             mode = "extraction"
             doc = standalone_extraction_doc(final_values, vocab=self.vocab)
         workspace.blobs.put_blob(xml_key, doc.encode("utf-8"))
+        # The writer's own key (the dg:inputs an XML output supplied) is not
+        # part of the values returned, which read as the file reads back.
+        clear_supplied_inputs(final_values)
         self.outcome = UsageOutcome.OK
         # The values are already stored: telemetry failing to build must not
         # turn this into a failed extraction.
@@ -5136,7 +5152,13 @@ def _normalized_evidence(raw: Any) -> list[dict[str, Any]]:
     locations}``: non-empty verbatim ``text`` and a page to ground it on —
     the tool's flat ``page_number``, or a ``locations`` list. Anything else
     can't be grounded, so it can't become a ``dg:chunk`` a verifier could
-    crop."""
+    crop.
+
+    An item's string ``value`` and ``type`` are kept: the ``dg:value`` and
+    ``xsi:type`` of its chunk, which a ``dg:calculation`` reads in place of
+    the text. A custom extractor returns them; phase 1's tool schema has
+    neither, and ``after_phase1`` removes any the model added before this
+    runs."""
     if not isinstance(raw, list):
         return []
     out: list[dict[str, Any]] = []
@@ -5160,7 +5182,8 @@ def _normalized_evidence(raw: Any) -> list[dict[str, Any]]:
             # An empty or unusable ``locations`` must not hide the flat page.
             pages = [{"page_number": item["page_number"]}]
         if pages:
-            out.append({"text": text, "locations": pages})
+            typed = {k: item[k] for k in ("value", "type") if isinstance(item.get(k), str)}
+            out.append({"text": text, "locations": pages, **typed})
     return out
 
 
@@ -5180,7 +5203,8 @@ def _normalize_leaf_provenance(values: Any) -> int:
     * ``inputs`` is a non-empty list of strings, or absent;
     * ``evidence`` (printed text the value used that the schema doesn't
       extract) is a non-empty list of ``{text, locations}`` items, each with
-      a page to ground on, or absent;
+      a page to ground on (and its string ``value`` and ``type``, if any),
+      or absent;
     * ``method`` is one of ``calculated``/``inferred``/``defaulted``, or absent;
     * a leaf with at least one usable location is printed (in full, or in part
       when it also has ``inputs``) and never carries a ``method``;

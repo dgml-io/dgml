@@ -87,6 +87,22 @@ def test_build_rnc_pins_observed_types_and_shapes(tmp_path: Path) -> None:
     assert "element dg:* {" not in rnc
 
 
+def test_build_rnc_allows_dg_calculation_wherever_dg_method_is(tmp_path: Path) -> None:
+    """``dg:calculation`` (DGML 0.72) is declared in ``common.atts`` and in
+    the attribute list a typed leaf carries instead, so a file with the
+    attribute is valid against the generated schema."""
+    xml = tmp_path / "doc.dgml.xml"
+    xml.write_text(_XML, encoding="utf-8")
+    rnc = build_rnc(_SCHEMA, [xml], label="synthetic")
+    common = rnc.split("common.atts =", 1)[1].split("\n\n", 1)[0]
+    assert "attribute dg:calculation { text }?," in common
+    # InvoiceNumber is a typed leaf: it lists its attributes itself.
+    typed = rnc.split("InvoiceNumber = element InvoiceNumber {", 1)[1].split("}\n", 1)[0]
+    assert "common.atts" not in typed
+    assert "attribute dg:calculation { text }?," in typed
+    assert rnc.count("attribute dg:calculation") == rnc.count("attribute dg:method")
+
+
 def test_rnc_reverse_defaults_without_comments() -> None:
     """A define with no comment block reconstructs as SchemaTag defaults."""
     rnc = "SomeTag = element SomeTag {\n  common.atts,\n  text\n}\n"
