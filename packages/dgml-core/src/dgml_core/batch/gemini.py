@@ -48,7 +48,7 @@ import hashlib
 import json
 import time
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, cast
 
 import httpx
@@ -158,9 +158,13 @@ class GeminiBatchError(Exception):
 
 @dataclass
 class _LoggingStub:
-    """The only attribute litellm's parsed-response transform reads."""
+    """The attributes litellm's parsed-response transform reads.
+
+    ``litellm_params`` is read for one switch, ``thought_signature_in_tool_call_id``;
+    left empty it takes litellm's default, as on the synchronous path."""
 
     optional_params: dict[str, Any]
+    litellm_params: dict[str, Any] = field(default_factory=dict[str, Any])
 
 
 def _available() -> None:

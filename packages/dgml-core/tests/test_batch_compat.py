@@ -53,13 +53,17 @@ def gated_backend() -> Iterator[None]:
     batch_registry._REGISTRY.update(saved)
 
 
-@pytest.mark.parametrize("version", ["1.85.0", "1.85.1", "1.85.99", "1.85.2rc1", "1.85.3.post1"])
+@pytest.mark.parametrize(
+    "version", ["1.114.0", "1.114.2", "1.114.99", "1.114.3rc1", "1.114.4.post1"]
+)
 def test_supported_versions_pass(monkeypatch: pytest.MonkeyPatch, version: str) -> None:
     monkeypatch.setattr(compat_mod, "litellm_version", lambda: version)
     require_supported_litellm()
 
 
-@pytest.mark.parametrize("version", ["1.84.9", "1.86.0", "2.0.0", "1.51.0", "not-a-version"])
+@pytest.mark.parametrize(
+    "version", ["1.113.9", "1.115.0", "1.85.1", "2.0.0", "1.51.0", "not-a-version"]
+)
 def test_unsupported_versions_fail(monkeypatch: pytest.MonkeyPatch, version: str) -> None:
     monkeypatch.setattr(compat_mod, "litellm_version", lambda: version)
     with pytest.raises(IncompatibleDependency) as info:

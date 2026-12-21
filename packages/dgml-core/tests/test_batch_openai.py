@@ -1617,14 +1617,14 @@ def test_preflight_refuses_extraction_that_litellm_bridges(network_attempts: lis
     assert network_attempts == []
 
 
-@pytest.mark.parametrize("effort", ["none", "minimal", "low", "medium", "high", "xhigh"])
+@pytest.mark.parametrize("effort", ["minimal", "low", "medium", "high", "xhigh"])
 def test_preflight_judges_extraction_by_the_configured_effort(
     network_attempts: list[str], effort: str
 ) -> None:
-    """The extraction pre-flight is fed the CONFIGURED values effort: any named
-    effort (litellm's ``"none"`` included — it is sent) plus tools bridges
-    gpt-5.4 to /v1/responses, so the phase-1 stage is refused before any step
-    pays; a chat-mode model with the same configured effort is allowed."""
+    """The extraction pre-flight is fed the CONFIGURED values effort: an active
+    effort plus tools bridges gpt-5.4 to /v1/responses, so the phase-1 stage is
+    refused before any step pays; a chat-mode model with the same configured
+    effort is allowed."""
     from dgml_core.batch import assert_batchable
     from dgml_core.batch.openai import responses_routed
     from dgml_core.errors import BatchUnavailable
@@ -1636,6 +1636,24 @@ def test_preflight_judges_extraction_by_the_configured_effort(
     with pytest.raises(BatchUnavailable, match=r"stage 'extraction' .*Responses API"):
         assert_batchable(values_batch_stages("openai/gpt-5.4", effort))
     assert_batchable(values_batch_stages("openai/gpt-4o", effort))
+    assert network_attempts == []
+
+
+def test_preflight_keeps_effort_none_on_chat_completions(network_attempts: list[str]) -> None:
+    """``"none"`` is not an active effort: litellm keeps gpt-5.4 with tools on
+    Chat Completions, so phase 1 is batchable. Phase 3 still sends an active
+    effort and is what refuses the run."""
+    from dgml_core.batch import assert_batchable
+    from dgml_core.batch.openai import responses_routed
+    from dgml_core.errors import BatchUnavailable
+    from dgml_core.grounded import values_batch_request, values_batch_stages
+
+    request = values_batch_request("openai/gpt-5.4", "none")
+    assert request["reasoning_effort"] == "none"
+    assert not responses_routed(request)
+    assert_batchable({"extraction": request})
+    with pytest.raises(BatchUnavailable, match=r"stage 'extraction\.locations' .*Responses API"):
+        assert_batchable(values_batch_stages("openai/gpt-5.4", "none"))
     assert network_attempts == []
 
 

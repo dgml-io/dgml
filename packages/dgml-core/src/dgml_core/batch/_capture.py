@@ -264,6 +264,26 @@ def _openai_client(
     )
 
 
+def _load_litellm_catalogs() -> None:
+    """Load the catalogs litellm fetches lazily, before the network is blocked.
+
+    litellm reads its Anthropic beta-headers catalog on the first Anthropic
+    request of a process: from ``litellm.anthropic_beta_headers_url``, or from
+    the copy it ships when that fails or ``LITELLM_LOCAL_ANTHROPIC_BETA_HEADERS``
+    / ``LITELLM_OFFLINE_MODE`` is set. Inside a capture that fetch would be a
+    refused network attempt and fail the first request encoded. Loading it here
+    gives the capture the catalog the synchronous path uses; litellm caches it,
+    so later captures do nothing. A litellm without the loader is left alone.
+    """
+    try:
+        from litellm import anthropic_beta_headers_manager as manager
+    except ImportError:
+        return
+    load = getattr(manager, "_load_beta_headers_config", None)
+    if callable(load):
+        load()
+
+
 def capture_sync_request(
     kwargs: Mapping[str, Any],
     *,
@@ -301,6 +321,7 @@ def capture_sync_request(
     else:  # pragma: no cover - exhaustive over CaptureSeam
         assert_never(seam)
     params["client"] = client
+    _load_litellm_catalogs()
     error: Exception | None = None
     with _network_blocked() as refused:
         try:
