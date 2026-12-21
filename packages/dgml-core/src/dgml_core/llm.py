@@ -786,13 +786,22 @@ def _require_supported_model(model: str, api_base: str | None) -> None:
     if api_base:
         return
     try:
-        litellm.get_model_info(model)
+        info = litellm.get_model_info(model)
     except Exception as exc:
         raise ModelNotSupported(
             f"model '{model}' is not a recognized model id — check the spelling and "
             "provider prefix (e.g. 'gemini/gemini-3.1-pro-preview'); it may be unavailable in "
             f"this litellm version ({short_error_message(exc)})"
         ) from exc
+    # Newer litellm answers for an id it has no entry for, with its provider's
+    # defaults, as long as the provider prefix is one it knows. The entry it
+    # read from is `key`: an id absent from the cost map was not recognized.
+    if info.get("key") not in litellm.model_cost:
+        raise ModelNotSupported(
+            f"model '{model}' is not a recognized model id — check the spelling and "
+            "provider prefix (e.g. 'gemini/gemini-3.1-pro-preview'); it may be unavailable in "
+            "this litellm version (no entry in litellm's model map)"
+        )
 
 
 def model_max_output_tokens(model: str, api_base: str | None = None) -> int | None:
