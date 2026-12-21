@@ -1059,7 +1059,7 @@ changes is the price and the wall-clock time.
   `BATCH_UNAVAILABLE`, naming the stage and model. The labeling model is
   checked under every vocabulary, because planning and links batch over it.
   Batch mode never quietly falls back to full price.
-- The batch backend supports litellm `>=1.85,<1.86` only, because it reuses
+- The batch backend supports litellm `>=1.114,<1.115` only, because it reuses
   litellm internals to send exactly the synchronous request. With another
   version installed, `--batch` fails with `BATCH_UNAVAILABLE`.
 - A request the provider could not serve is retried once in the next wave,

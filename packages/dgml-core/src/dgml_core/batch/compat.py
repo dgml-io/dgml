@@ -37,9 +37,9 @@ from importlib import metadata
 
 #: The litellm range the batch backends are verified against (a PEP 440
 #: specifier, for display; :data:`_LOWER` / :data:`_UPPER` are what is checked).
-SUPPORTED_LITELLM = ">=1.85,<1.86"
-_LOWER = (1, 85)  # inclusive
-_UPPER = (1, 86)  # exclusive
+SUPPORTED_LITELLM = ">=1.114,<1.115"
+_LOWER = (1, 114)  # inclusive
+_UPPER = (1, 115)  # exclusive
 _RELEASE = re.compile(r"^\s*v?(\d+)(?:\.(\d+))?(?:\.(\d+))?")
 
 
@@ -51,7 +51,7 @@ class IncompatibleDependency(ImportError):
 
 
 def _release(version: str) -> tuple[int, int, int] | None:
-    """``"1.85.1"`` → ``(1, 85, 1)``; pre/post/local suffixes are ignored."""
+    """``"1.114.2"`` → ``(1, 114, 2)``; pre/post/local suffixes are ignored."""
     match = _RELEASE.match(version)
     if match is None:
         return None

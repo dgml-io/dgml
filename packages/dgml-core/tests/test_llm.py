@@ -1261,7 +1261,10 @@ def test_opus_55_lowest_effort_reaches_the_wire_as_adaptive_thinking(
     with contextlib.suppress(Exception):
         litellm.completion(**kwargs, max_retries=0)
     (body,) = sent
-    assert body["thinking"] == {"type": "adaptive"}
+    # litellm may add fields beside the type (1.114 adds `display`); the type
+    # and the absence of a budget are what Opus 5.5 needs.
+    assert body["thinking"]["type"] == "adaptive"
+    assert "budget_tokens" not in body["thinking"]
     assert body["output_config"] == {"effort": "low"}
     assert body["tool_choice"] == {"type": "auto"}
     assert [t["name"] for t in body["tools"]] == ["submit"]
