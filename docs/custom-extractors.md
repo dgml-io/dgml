@@ -232,12 +232,15 @@ on it writes.
 
 ### The output
 
-`ExtractorOutput(values, model=None, usage=None, stats=None, tool_calls=0)`.
+`ExtractorOutput(values=None, model=None, usage=None, stats=None, tool_calls=0, *, xml=None)`.
+
+An output sets exactly one of `values` and `xml`. Nothing is declared up
+front: dgml reads the form from each output, so one extractor can return a
+tree for one file and XML for the next.
 
 `values` is the values tree, the shape `dgml extraction get-values` prints
-and `dgml_core.extraction_xml.dgml_xml_to_values` reads back (an extractor
-that produces DGML XML can convert with it). A field is a leaf dict, a
-container a dict, a collection a list of entries. Every leaf is:
+and `dgml_core.extraction_xml.dgml_xml_to_values` reads back. A field is a
+leaf dict, a container a dict, a collection a list of entries. Every leaf is:
 
 ```json
 {
@@ -259,6 +262,27 @@ container a dict, a collection a list of entries. Every leaf is:
   (`"LineItems[2].Amount=$27.05"`) or `evidence` listing printed text used
   (`{"text": ..., "locations": [...]}`), or `defaulted` with nothing else.
   A value printed in part carries both `locations` and `inputs`.
+- A `calculated` value may carry `calculation`: the XPath 3.1 expression that
+  computes its `value` from what it used, written as `dg:calculation`
+  (DGML 0.72).
+  - `$in` is the sequence of what the value used, in `dg:inputs` order: its
+    `inputs` in the order returned, then its `evidence` items in the order
+    returned. Refer to them as `$in[1]`, `$in[2]`, and so on.
+  - dgml writes the expression as returned. It does not evaluate or parse it.
+  - Return only inputs that resolve. dgml cannot tell which inputs the
+    expression reads, so when it drops one (an input that names nothing, a
+    value it dropped, an `evidence` item with no box) it leaves
+    `dg:calculation` out for that value. The value, its other inputs and
+    `dg:method="calculated"` are still written, and the drop is counted in
+    `dropped_inputs`. An input dgml re-points keeps the expression.
+  - The expression reads each input's typed value, not its text. A field
+    gets its type from the schema. An `evidence` item read as a number or a
+    date carries `type` (`"decimal"`, an XSD type name with no prefix), and
+    `value` (`"118.92"`) when its text is not already that value (`$118.92`).
+    Both are written as the chunk's `xsi:type` and `dg:value` exactly as
+    returned. Without `type` the item is read as a double in arithmetic.
+  - It is written only with `dg:method="calculated"`. A value with
+    `locations` is printed, and is written with neither.
 
 `usage` is the extractor's cost and token totals in the `usage.jsonl` keys
 (`cost_usd`, `prompt_tokens`, `completion_tokens`, `total_tokens`,
@@ -267,19 +291,110 @@ even after a fallback. `stats` is free-form JSON carried as
 `extractor.details` in the stats file. Neither can fail the file: a malformed
 block is dropped with one WARNING.
 
+### Returning DGML XML
+
+An extractor that already renders DGML returns it as `xml` (keyword-only)
+and needs nothing from dgml-core beyond the contract types:
+
+```python
+return ExtractorOutput(xml=xml_bytes, model=self.model)
+```
+
+dgml converts the document to the values tree, as `dgml_xml_to_values` does
+with the docset's vocabulary, then checks and writes that tree exactly as it
+does one returned as `values`. The DGML dgml writes is its own rendering of
+the tree, not the document you returned. Provide:
+
+- A well-formed document whose root has a `dg:extraction` child, or is one.
+  The rest of the document is ignored. A document with no `dg:extraction` is
+  refused, not read as "nothing found".
+- The `dg` prefix bound to `http://dgml.io/ns/dg#`. Field elements are
+  matched to the schema by local name, whatever their namespace.
+- No DOCTYPE.
+- `bytes`, or `str` with no encoding declaration.
+- `dg:origin` boxes as `page left top right bottom`, whole pixels of
+  `page_size(page)`, several boxes separated by `;`. dgml does not rescale. A
+  box that is not five whole numbers is refused.
+- Each value's text directly in its element, with no child elements (refused).
+  Comments and processing instructions are ignored.
+- Evidence as `dg:chunk` elements with an `xml:id`, holding text only (a
+  child element is refused), each named by the `dg:inputs` of the value that
+  uses it. They go inside `dg:extraction`, outside any value's element. A
+  chunk elsewhere in the document is not read as evidence, and a reference to
+  it stays as written. A chunk a `dg:calculation` reads as a number or a date
+  carries `xsi:type`, and `dg:value` whenever its text is not already the
+  value (DGML 0.72, §13 rule 7).
+- Every `xml:id` unique and a valid XML name, so not one that starts with a
+  digit. Another is refused as not well formed.
+
+| In your XML | In the DGML dgml writes |
+| --- | --- |
+| Text, `dg:value`, `dg:origin`, `dg:method` | Kept, after the checks below. |
+| `dg:inputs` | Kept: a reference to a field becomes its path, one to a `dg:chunk` becomes `evidence`, and both are written again, fields first and then chunks. A reference to an id the document lacks stays as written. |
+| `dg:calculation` | Kept as written, on a value with `dg:method="calculated"` and no `dg:origin`, while every input it was written against is kept (see below). On any other value the output is refused. |
+| `xsi:type` on a field | Not read. dgml writes the type the docset's schema declares for the field, or the one it detects in the text. |
+| `dg:value` and `xsi:type` on a `dg:chunk` | Kept as written: no schema declares a chunk's type. The type is written with no prefix, so `xs:decimal` becomes `decimal` when `xs` is bound to XML Schema. A type under any other prefix is left out. |
+| `xml:id` | Not kept. dgml gives the elements a `dg:inputs` names ids it derives from their paths. |
+
+A value with `dg:calculation` is the exception to the `dg:inputs` and `xml:id`
+rows. Its expression counts on the order of `dg:inputs` (`$in[1]`) and on the
+ids of its inputs (`$<xml:id>`), so dgml writes both as you gave them:
+
+- Its `dg:inputs` keeps your order, with fields and chunks in any order.
+- The fields and chunks it names keep your `xml:id`.
+- This holds while dgml writes every one of its inputs. When dgml drops one (a
+  reference that names nothing in the document, or a value or chunk that is
+  dropped), it writes the rest fields first and with its own ids, and leaves
+  `dg:calculation` out: `$in[2]` and `$<xml:id>` would no longer name what
+  they did. The value keeps `dg:method="calculated"`.
+- An id is unique in the file dgml writes. An input whose id the file's
+  generated document tree already holds gets dgml's id, and the value's
+  `dg:calculation` is left out for the same reason.
+- An id of yours that is kept always names the input you gave it to. Where it
+  is also the id dgml derives for another element, that element's id gets a
+  suffix (`vendor--2`).
+- A chunk that two values with `dg:calculation` name is written once, under
+  your id, and both `dg:inputs` reference it. A value without
+  `dg:calculation` that names the same chunk gets its own copy, under dgml's
+  id.
+
+Beyond the refusals above, dgml reads from `dg:extraction` only what the
+conversion recognises: the schema's elements, their text and the attributes in
+the table above. Anything else is ignored with no error, where the values form would
+refuse it, so check the values written and `dropped_unboxed` while you develop
+an extractor. In particular:
+
+- Only the first `dg:extraction` is read.
+- A nested element the schema does not declare is left out. A top-level one
+  is refused, as is a top-level `dg:chunk` that no `dg:inputs` names.
+- A `dg:method` that is not one of the three is not read. The value then
+  reads as `inferred` when it has `dg:inputs` and no box, and as having no
+  method otherwise. A value with no box and no method reads as printed with
+  no box, and is dropped as unsupported.
+- Where an element repeats and the schema declares one, the last is taken.
+- A `dg:inputs` reference that names nothing (an id the document lacks, or a
+  chunk outside `dg:extraction`) is not an error. A value with no box and no
+  reference that resolves is dropped as unsupported.
+
 ### What dgml checks
 
 The output is validated before anything else touches it; a failure is
 `EXTRACTOR_OUTPUT_INVALID`, listing up to ten problems with their paths:
 
-1. It is an `ExtractorOutput` whose `values` is a JSON-serializable dict.
+1. It is an `ExtractorOutput` that sets one of `values`, a JSON-serializable
+   dict, and `xml`, a document dgml can read (see "Returning DGML XML"). An
+   `xml` output is converted here, and rules 2 to 4 apply to its tree, with
+   the same paths.
 2. The tree follows the vocabulary strictly: root keys are schema roots, a
    field is a dict, a container a dict, a collection a list of dicts, a
    choice one of its alternatives, and an unknown key is an error. An empty
    tree, or roots set to `null`, is a legal "nothing found".
 3. Each leaf: `text` is a string; `value`, if present, a string; `method` one
    of `calculated`, `inferred`, `defaulted`; `inputs` a non-empty list of
-   non-empty strings; `evidence` a list of `{text, locations}`.
+   non-empty strings; `evidence` a list of `{text, locations}`, where an
+   item's `value`, if present, is a string and its `type` an XSD type name
+   with no prefix; `calculation`, if present, a non-empty string on a leaf
+   whose `method` is `calculated`.
 4. Each location: `page_number` in `1..page_count`; `bounding_box` four
    integers with `left < right` and `top < bottom`, inside the page's pixel
    size when it is known.
@@ -288,8 +403,14 @@ The tree then gets the normalization dgml's own phase-1 output gets, and the
 box verification: where the page has a text layer, the words under each box
 must read as the leaf's `text` (letters and digits, case-insensitive); a box
 that does not is moved to the one exact match on its line or rejected, and a
-printed value left with no box is dropped. The stats count `snapped_boxes`,
-`rejected_boxes` and `dropped_unboxed_values`. An extractor that checks its
+printed value left with no box is dropped, as dgml's own are (listed in
+`dropped_unboxed`). `grounded.keep_unboxed_values` does not keep it: that
+setting keeps values grounding never boxed, not values the page's own text
+contradicted. The stats count `snapped_boxes`, `rejected_boxes` and
+`dropped_unboxed_values`. A rejected box is the only
+way a printed value of yours reaches that step with no box: one returned
+without a box fails rule 4, and `locations: []` names no page, so the value
+reads as bare and is dropped as unsupported. An extractor that checks its
 own boxes, and may return a normalized `text` the page does not print, sets
 `verifies_boxes: ClassVar[bool] = True`: dgml then runs the check on a copy,
 keeps the counts, and writes the boxes as returned (`boxes_verified:
@@ -314,7 +435,8 @@ with `"provider": null`.
 
 In job mode each accepted output is recorded under the job
 (`inputs/extractor/<docset>/<file>.json`, with the extractor's name), so a
-resumed run replays it and never calls the extractor for that file again. A
+resumed run replays it and never calls the extractor for that file again. The
+record holds the values tree, converted from an `xml` output, never the XML. A
 failed or rejected output is not recorded: the resume calls the extractor
 again, and takes its tree if it succeeds or replays the fallback's phase 1 if
 not.
@@ -403,5 +525,8 @@ JSON surface, and never configure handlers or levels.
 | `….parse_config raised <Type>: …` | Your `parse_config` raised that exception. |
 | `'extractors.<name>': unknown fields in 'extractors' for provider …` | An option not in `config_fields`. |
 | `extractor … failed: extractor output is invalid (N problems): …` | See "What dgml checks"; each problem names its path. |
+| `extractor … failed: ExtractorOutput.xml …` | The XML is not well formed (an `xml:id` that is not a unique XML name included), has a DOCTYPE, is `str` with an encoding declaration, or has no `dg:extraction` element, which is also what a `dg` prefix bound to another namespace gives. See "Returning DGML XML". |
+| `extractor … failed: ExtractorOutput sets both values and xml` (or `neither`) | Set exactly one. |
+| `chunk: unknown key` for an `xml` output | A top-level `dg:chunk` is named by no `dg:inputs`. |
 | `extractor … failed: <Type>: …` | The extractor raised that exception, with no fallback. |
 | `extractor … failed … extracted with dgml's own pipeline instead` | A fallback. The error is in the message and in the stats block. |

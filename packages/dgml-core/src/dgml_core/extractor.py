@@ -17,7 +17,8 @@ An extractor takes an :class:`ExtractionRequest` (the docset id, its schema,
 the file, and accessors for its PDF, page words and page images) and returns an
 :class:`ExtractorOutput`: the values tree in the shape
 :func:`dgml_core.extraction_xml.dgml_xml_to_values` reads back, every printed
-value already boxed. dgml then runs what it runs after its own phases: the
+value already boxed, or a DGML document dgml converts to that tree itself.
+dgml then runs what it runs after its own phases: the
 provenance normalization, :func:`~dgml_core.matching.verify_boxes`,
 :func:`~dgml_core.extraction_xml.drop_unboxed_values`, the XML write and the
 telemetry. The extractor never writes to the workspace.
@@ -73,7 +74,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 from .concurrency import map_concurrent
 from .config import load_merged_config
 from .default_config import Provider
-from .dg_refs import METHODS
+from .dg_refs import METHODS, SUPPLIED_INPUTS_KEY, ValueMethod
 from .errors import (
     DgmlError,
     ExtractorConfigInvalid,
@@ -110,7 +111,9 @@ UNIVERSAL_EXTRACTOR_FIELDS = frozenset({"provider", "fallback", "max_concurrency
 _MAX_REPORTED_PROBLEMS = 10
 
 #: The keys a leaf may carry (the ``extracted_value`` shape).
-_LEAF_KEYS = frozenset({"text", "value", "locations", "inputs", "evidence", "method"})
+_LEAF_KEYS = frozenset(
+    {"text", "value", "locations", "inputs", "evidence", "method", "calculation"}
+)
 
 
 @dataclass(frozen=True)
@@ -223,7 +226,11 @@ class ExtractionRequest:
 class ExtractorOutput:
     """What an extractor returns for one file.
 
-    ``values`` is the tree :func:`validate_extractor_output` checks. ``model``
+    Exactly one of ``values`` and ``xml`` is set, chosen per output. ``values``
+    is the tree :func:`validate_extractor_output` checks. ``xml`` (keyword-only)
+    is a DGML document whose root holds a ``dg:extraction`` element, as bytes or
+    as text with no encoding declaration; dgml converts it to that tree
+    (:func:`output_values`) and checks it the same way. ``model``
     names what produced it, for the result and the stats. ``usage`` is the
     extractor's cost and token totals in the ``usage.jsonl`` keys (``cost_usd``,
     ``prompt_tokens``, ``completion_tokens``, ``total_tokens``,
@@ -231,11 +238,13 @@ class ExtractorOutput:
     JSON the stats file carries verbatim. Neither can fail the file.
     """
 
-    values: dict[str, Any]
+    values: dict[str, Any] | None = None
     model: str | None = None
     usage: Mapping[str, Any] | None = None
     stats: Mapping[str, Any] | None = None
     tool_calls: int = 0
+    _: KW_ONLY
+    xml: bytes | str | None = None
 
 
 class ValueExtractor(ProviderConfigFields, ABC):
@@ -566,25 +575,94 @@ def validate_extractor_output(
     """Check an extractor's output before anything else touches it, raising
     :class:`ExtractorOutputInvalid` with up to ten problems, each with a path.
 
-    Rules: *output* is an :class:`ExtractorOutput` whose ``values`` is a
-    JSON-serializable dict; the tree follows the vocabulary strictly
+    Rules: *output* is an :class:`ExtractorOutput` with a tree
+    (:func:`output_values`), a JSON-serializable dict; the tree follows the
+    vocabulary strictly
     (:func:`vocabulary_problems`); every leaf has a ``text`` string and only
-    the leaf keys, with ``value`` a string, ``method`` one of the three, and
-    ``inputs`` a non-empty list of non-empty strings; every location is a dict
+    the leaf keys (and dgml's own ``SUPPLIED_INPUTS_KEY``, which the tree of an
+    XML output carries), with ``value`` a string, ``method`` one of the three,
+    ``inputs`` a non-empty list of non-empty strings, and ``calculation`` a
+    non-empty string on a leaf whose ``method`` is ``calculated``; an
+    ``evidence`` item's ``value``, if present, is a string and its ``type`` an
+    XSD type name with no prefix; every location is a dict
     with ``page_number`` in ``1..page_count`` and a ``bounding_box`` of four
     ints, ``left < right``, ``top < bottom``, inside the page's pixel size when
     *page_size* knows it. ``usage`` and ``stats`` are not checked here: they
     are telemetry (:func:`clean_usage`, :func:`clean_stats`).
     """
+    validate_output_values(
+        output_values(output, vocab=vocab), vocab=vocab, page_count=page_count, page_size=page_size
+    )
+
+
+def output_values(output: Any, *, vocab: Vocabulary) -> dict[str, Any]:
+    """*output*'s values tree: its ``values``, or its ``xml`` converted as
+    :func:`~dgml_core.extraction_xml.dgml_xml_to_values` converts a file's.
+
+    Raises :class:`ExtractorOutputInvalid` when *output* is not an
+    :class:`ExtractorOutput`, sets both forms or neither, or holds ``values``
+    that is not a dict or ``xml`` that
+    :func:`~dgml_core.extraction_xml.parse_supplied_xml` refuses, that has no
+    ``dg:extraction`` element, or whose conversion would lose something (the
+    ``problems`` of :func:`~dgml_core.extraction_xml.root_to_values`).
+    """
     if not isinstance(output, ExtractorOutput):
         raise ExtractorOutputInvalid(
             f"extractor must return an ExtractorOutput, got {type(output).__name__}"
         )
-    values = output.values
-    if not isinstance(values, dict):
+    values, xml = output.values, output.xml
+    if xml is None:
+        if values is None:
+            raise ExtractorOutputInvalid("ExtractorOutput sets neither values nor xml")
+        if not isinstance(values, dict):
+            raise ExtractorOutputInvalid(
+                f"ExtractorOutput.values must be a dict, got {type(values).__name__}"
+            )
+        return values
+    if values is not None:
+        raise ExtractorOutputInvalid("ExtractorOutput sets both values and xml; set one")
+    if not isinstance(xml, bytes | str):
         raise ExtractorOutputInvalid(
-            f"ExtractorOutput.values must be a dict, got {type(values).__name__}"
+            f"ExtractorOutput.xml must be bytes or str, got {type(xml).__name__}"
         )
+    from .extraction_xml import EXTRACTION_TAG, parse_supplied_xml, root_to_values
+
+    try:
+        root = parse_supplied_xml(xml)
+    except ValueError as exc:
+        raise ExtractorOutputInvalid(f"ExtractorOutput.xml {exc}") from exc
+    # Without one the converter reads the root's own children, so an error
+    # document or an empty root would pass as "nothing found".
+    if root.tag != EXTRACTION_TAG and all(c.tag != EXTRACTION_TAG for c in root):
+        raise ExtractorOutputInvalid("ExtractorOutput.xml has no dg:extraction element")
+    problems: list[str] = []
+    # dgml writes this tree back as XML, so a value with dg:calculation keeps
+    # the dg:inputs order and the xml:ids its expression was written against.
+    tree = root_to_values(root, vocab=vocab, problems=problems, keep_supplied_inputs=True)
+    if problems:
+        raise _problems_error(problems)
+    return tree
+
+
+def _problems_error(problems: list[str]) -> ExtractorOutputInvalid:
+    shown = problems[:_MAX_REPORTED_PROBLEMS]
+    more = len(problems) - len(shown)
+    tail = f"; and {more} more" if more > 0 else ""
+    return ExtractorOutputInvalid(
+        f"extractor output is invalid ({len(problems)} problem"
+        f"{'s' if len(problems) != 1 else ''}): " + "; ".join(shown) + tail
+    )
+
+
+def validate_output_values(
+    values: dict[str, Any],
+    *,
+    vocab: Vocabulary,
+    page_count: int,
+    page_size: Callable[[int], tuple[int, int] | None],
+) -> None:
+    """:func:`validate_extractor_output`'s rules for a tree
+    :func:`output_values` returned."""
     try:
         json.dumps(values, allow_nan=False)
     except (TypeError, ValueError) as exc:
@@ -602,13 +680,7 @@ def validate_extractor_output(
 
         problems = _leaf_problems(values, vocab, page_count=page_count, page_size=size_of)
     if problems:
-        shown = problems[:_MAX_REPORTED_PROBLEMS]
-        more = len(problems) - len(shown)
-        tail = f"; and {more} more" if more > 0 else ""
-        raise ExtractorOutputInvalid(
-            f"extractor output is invalid ({len(problems)} problem"
-            f"{'s' if len(problems) != 1 else ''}): " + "; ".join(shown) + tail
-        )
+        raise _problems_error(problems)
 
 
 def vocabulary_problems(values: dict[str, Any], vocab: Vocabulary) -> list[str]:
@@ -678,6 +750,7 @@ def _leaf_problems(
 ) -> list[str]:
     """Leaf-shape and location problems, walking by the vocabulary so a
     ``choice`` leaf is told apart from its group form."""
+    from .extraction_xml import evidence_type
     from .matching import path_to_str
 
     problems: list[str] = []
@@ -685,8 +758,23 @@ def _leaf_problems(
     def check_leaf(leaf: dict[str, Any], path: LeafPath) -> None:
         where = path_to_str(path)
         for key in leaf:
-            if key not in _LEAF_KEYS:
+            if key not in _LEAF_KEYS and key != SUPPLIED_INPUTS_KEY:
                 problems.append(f"{where}.{key}: unknown leaf key")
+        # dgml's own key, on the tree of an XML output and in a job's record
+        # of one. Only its shape is checked: the writer ignores a list that
+        # does not match the leaf's inputs.
+        if SUPPLIED_INPUTS_KEY in leaf:
+            supplied = leaf[SUPPLIED_INPUTS_KEY]
+            if not isinstance(supplied, list) or not all(
+                isinstance(ref, dict)
+                and set(ref) == {"id", "evidence"}
+                and isinstance(ref["id"], str)
+                and isinstance(ref["evidence"], bool)
+                for ref in supplied
+            ):
+                problems.append(
+                    f"{where}.{SUPPLIED_INPUTS_KEY}: must be a list of {{id, evidence}}"
+                )
         if not isinstance(leaf.get("text"), str):
             problems.append(f"{where}.text: must be a string")
         if "value" in leaf and not isinstance(leaf["value"], str):
@@ -701,6 +789,14 @@ def _leaf_problems(
                 or not all(isinstance(r, str) and r.strip() for r in inputs)
             ):
                 problems.append(f"{where}.inputs: must be a non-empty list of non-empty strings")
+        if "calculation" in leaf:
+            calculation = leaf["calculation"]
+            if not isinstance(calculation, str) or not calculation.strip():
+                problems.append(f"{where}.calculation: must be a non-empty string")
+            elif leaf.get("method") != ValueMethod.CALCULATED:
+                problems.append(
+                    f'{where}.calculation: needs method "{ValueMethod.CALCULATED}" on the leaf'
+                )
         if "locations" in leaf:
             check_locations(leaf["locations"], path + ("locations",))
         if "evidence" in leaf:
@@ -717,6 +813,16 @@ def _leaf_problems(
                     ):
                         problems.append(f"{path_to_str(item_path)}: must be {{text, locations}}")
                         continue
+                    # The chunk's dg:value and xsi:type, which a calculation
+                    # reads. dgml writes no prefix binding for XML Schema, so
+                    # the type is a bare name.
+                    if "value" in item and not isinstance(item["value"], str):
+                        problems.append(f"{path_to_str(item_path)}.value: must be a string")
+                    if "type" in item and evidence_type(item) is None:
+                        problems.append(
+                            f"{path_to_str(item_path)}.type: must be an XSD type name "
+                            "with no prefix, such as 'decimal'"
+                        )
                     check_locations(item["locations"], item_path + ("locations",))
 
     def check_locations(locations: Any, path: LeafPath) -> None:
@@ -829,7 +935,12 @@ def clean_stats(stats: Any, *, file_id: str) -> dict[str, Any] | None:
 def output_to_json(output: ExtractorOutput, *, extractor: str | None = None) -> bytes:
     """A validated output as the bytes a batch job records under
     ``inputs/extractor/<docset>/<file>.json``. *extractor* is the name of the
-    extractor that produced it, which :func:`output_from_json` checks."""
+    extractor that produced it, which :func:`output_from_json` checks.
+
+    A record holds the tree, never XML: raises ``ValueError`` for an output
+    with no ``values`` (pass the tree :func:`output_values` returned)."""
+    if output.values is None:
+        raise ValueError("a job record holds values; this output has none")
     doc = {
         "extractor": extractor,
         "values": output.values,

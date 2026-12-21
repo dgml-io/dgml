@@ -35,6 +35,7 @@ Everything a model needs to reason over the document:
 - `xsi:type` — type annotations (`date`, `decimal`, `integer`, …)
 - `dg:itemprop` / `dg:href` — named semantic links between elements
 - `dg:inputs` / `dg:method` — what a value was produced from, and how (DGML 0.71)
+- `dg:calculation` — the XPath 3.1 expression a calculated value was computed with (DGML 0.72)
 - `xml:id` — element identifiers used by cross-references
 - All text content
 - All namespace declarations

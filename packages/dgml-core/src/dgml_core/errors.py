@@ -449,6 +449,28 @@ class BatchPending(BaseException):
         self.requests_in_flight = requests_in_flight
 
 
+class TimeLimitExceeded(BaseException):
+    """The operation's time limit (:func:`dgml_core.time_limit`, the CLI's
+    ``--time-limit``) ran out: no time was left for the next model call, or for
+    retrying one that failed. Raised before the request is sent, or after an
+    attempt the limit cut short, so nothing is left running when it propagates.
+
+    A :class:`BaseException`, like :class:`BatchPending`, so the pipeline's
+    per-file ``except Exception`` catch-alls cannot turn it into a soft
+    per-file error and let the run carry on past its limit. ``limit_s`` is the
+    limit as it was set."""
+
+    code = "TIME_LIMIT_EXCEEDED"
+
+    def __init__(self, limit_s: float) -> None:
+        super().__init__(f"the time limit of {limit_s:g}s ran out")
+        self.limit_s = limit_s
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        # The default rebuilds from ``args`` (the message), not ``limit_s``.
+        return (type(self), (self.limit_s,))
+
+
 class ClassificationConfigMissing(DgmlError):
     code = "CLASSIFICATION_CONFIG_MISSING"
 

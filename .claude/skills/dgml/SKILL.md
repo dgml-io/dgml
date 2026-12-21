@@ -550,6 +550,16 @@ extract). `--debug` also writes a value extraction's per-file
 add-file`, auto-classifying `file add`, `cluster`, and `extraction extract`.
 Coverage summaries still print on stderr under `--verbose` regardless.
 
+**`--time-limit` bounds a whole command.** When the command runs under an outer
+limit (a container function, a CI step, your own tool timeout), pass a global
+`--time-limit` a little below it — `uv run dgml --time-limit 13m extraction
+extract "$ds" --all` under a 15-minute limit. Every model call then gets only
+the time left, and once it runs out the command stops with
+`TIME_LIMIT_EXCEEDED` (exit 1) rather than being killed mid-request with the
+provider still billing. Files finished before it keep what they wrote
+(`cluster --skip-existing` picks up from there), and a `--batch` job stopped
+this way resumes with `dgml batch resume`.
+
 **Parallelism.** `--max-parallel-calls` transcribes that many documents
 concurrently (windows *within* a document stay serial, since each window
 sees the previous window's tail). The calls are network-bound, so threads
@@ -884,12 +894,19 @@ its own text is printed), `inputs` (dotted paths of the values it used), and,
 when the page doesn't print it, `method`: `calculated`, `inferred`, or
 `defaulted` (no inputs). The XML carries the same as `dg:origin` (boxes only),
 `dg:inputs` (`#id; #id`, with the targets given `xml:id`s) and `dg:method`. A
+`calculated` value may also carry `calculation` (`dg:calculation`, DGML 0.72):
+the XPath 3.1 expression it was computed with. Only a custom extractor
+supplies it, and dgml writes it as returned without evaluating it. A
 value printed only in part, like a "3/1" period start whose year comes from
 the commencement date, keeps its boxes **and** names its `inputs`. A box whose
 words on the page's text layer don't read as its value moves to the nearest exact
 match on its line (`matching.snapped_boxes`) or is stripped
 (`matching.rejected_boxes`), and a printed value left with no box is dropped
-rather than written without `dg:origin` (`matching.dropped_unboxed_values`). Printed
+rather than written without `dg:origin` (`matching.dropped_unboxed_values`),
+a custom extractor's included. With `grounded.keep_unboxed_values = true` it is
+written instead as plain printed text, without `dg:origin`, `inputs` or
+`evidence`, and listed in `matching.kept_unboxed`; the page it names may be one
+the file does not have, so a kept value is no evidence it is on the page. Printed
 text a value used that no schema field extracts comes back as `evidence`
 (`[{text, locations}]`) and is written as an anonymous `dg:chunk` next to the
 field. When writing a derivation `## Prompt:`, prefer making every input it

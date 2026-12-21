@@ -1624,7 +1624,12 @@ def test_box_on_a_neighbouring_number_snaps_to_the_match_on_its_line(
 
 
 def test_box_with_no_match_on_its_line_is_stripped(workspace: Workspace) -> None:
-    assert _verify(workspace, "99999", [1003, 100, 1105, 130]) == (1, [{"page_number": 1}])
+    """The box goes and the page stays, marked rejected: the text layer
+    contradicted the value, so keep_unboxed_values must not keep it."""
+    assert _verify(workspace, "99999", [1003, 100, 1105, 130]) == (
+        1,
+        [{"page_number": 1, "rejected": True}],
+    )
 
 
 def test_box_on_the_value_is_kept(workspace: Workspace) -> None:
@@ -1858,7 +1863,7 @@ def test_boxes_that_cannot_spell_the_value_together_are_judged_alone(
     }
     check = verify_boxes(workspace, "f1aaaaaaaaaa", values)
     assert check.rejected == 2
-    assert values["Name"]["locations"] == [{"page_number": 1}, {"page_number": 1}]
+    assert values["Name"]["locations"] == [{"page_number": 1, "rejected": True}] * 2
 
 
 # Section labels: the section heading prints in capitals; the totals line
@@ -1922,7 +1927,7 @@ def test_lowercase_value_does_not_take_a_capitalised_run(workspace: Workspace) -
     check, locs = _verify_label(workspace, "gas charges", [100, 2200, 480, 2230])
     # Neither run reads "gas charges" with its case, and the page doesn't
     # print it that way: the box can't be placed.
-    assert check.rejected == 1 and locs == [{"page_number": 1}]
+    assert check.rejected == 1 and locs == [{"page_number": 1, "rejected": True}]
 
 
 _PROVIDER_PAGE = [
@@ -1962,7 +1967,7 @@ def test_snap_refuses_two_equally_near_copies(workspace: Workspace) -> None:
         {"t": "Northwind", "l": [72, 1100, 212, 1130]},
     ]
     check, locs = _verify_on(workspace, words, "Northwind", [44, 1000, 240, 1030])
-    assert check.rejected == 1 and locs == [{"page_number": 1}]
+    assert check.rejected == 1 and locs == [{"page_number": 1, "rejected": True}]
 
 
 def test_pageless_values_are_placed_where_their_text_is_printed(workspace: Workspace) -> None:

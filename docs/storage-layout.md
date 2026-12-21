@@ -548,8 +548,8 @@ family (an explicit tier always overrides its family default):
 family   = "anthropic_google"
 light    = "gemini/gemini-3.5-flash-lite"  # classification, style
 standard = "anthropic/claude-haiku-5-5"    # transcription, text extraction
-advanced = "anthropic/claude-sonnet-5"     # labeling, value extraction
-expert   = "anthropic/claude-opus-5"       # schema generation
+advanced = "anthropic/claude-sonnet-5-5"   # labeling, value extraction
+expert   = "anthropic/claude-opus-5-5"     # schema generation
 ```
 
 (The tier→task mapping lives in code and may change; it is not written into the
@@ -579,7 +579,7 @@ from the model it was written beside.
 family = "anthropic_google"
 anthropic_api_key_env = "ANTHROPIC_API_KEY"   # onto every keyless anthropic/… model
 google_api_key_env    = "GEMINI_API_KEY"      # … and every keyless gemini/… one
-expert          = "anthropic/claude-opus-5"
+expert          = "anthropic/claude-opus-5-5"
 expert_api_key_env = "OPUS_KEY"               # this tier's own key …
 expert_api_base = "https://proxy.example"     # … and endpoint
 ```
@@ -609,7 +609,7 @@ expert_api_base = "https://proxy.example"     # … and endpoint
   change across dgml upgrades** — and in a mixed family may belong to another
   provider (in `anthropic_google`, `light` is a Gemini model, so `light_api_key`
   there must be a Google key). To know which model a key is sent to, pin the tier
-  beside it (`expert = "anthropic/claude-opus-5"`).
+  beside it (`expert = "anthropic/claude-opus-5-5"`).
 - **Per provider**: `anthropic_api_key`, `google_api_key`, `openai_api_key` (or
   the `_env` form) merges like any other setting — the highest layer that sets
   either form wins, so a key in `DGML_MODELS__ANTHROPIC_API_KEY_ENV` overrides one
@@ -767,7 +767,7 @@ credentials.
 
 ```toml
 [grounded]
-schema_model = "anthropic/claude-opus-5"
+schema_model = "anthropic/claude-opus-5-5"
 values_model = "gemini/gemini-3.1-pro-preview"
 schema_api_key_env = "ANTHROPIC_API_KEY"
 values_api_key_env = "GEMINI_API_KEY"
@@ -805,6 +805,25 @@ Field rules:
   checked by name, not against what the model supports: one the provider
   refuses fails in phase 3, after the values call has been paid for, on the
   first page that needs grounding.
+- `call_timeout_seconds` — optional positive number, default `1800`. The
+  timeout of each HTTP attempt of a synchronous model call schema generation
+  and extraction make (not `--batch` requests). It bounds one attempt, not the
+  call — a timed-out attempt is retried — nor the run. To bound a whole run
+  that executes inside a limited environment, use the global `--time-limit`
+  flag (the library's `dgml_core.time_limit`) instead: every call then gets
+  only the time left, so none is still running, and billing, when the limit
+  passes.
+- `keep_unboxed_values` — optional bool, default `false`. When `true`, a
+  printed value grounding found no box for is written without `dg:origin`
+  instead of dropped, and listed in `matching.kept_unboxed`; a value printed in
+  part loses its `inputs`, `evidence` and normalized `value`, so it reads as
+  printed text. A value whose box the text-layer check rejected is still
+  dropped (so a custom extractor's values are unaffected). For
+  scanned pages, where a value phase 1 read can fail to get a box. Such a value
+  can't be checked against the page, and the page it names may be one the file
+  does not have: a kept value is not evidence it was found on the page. No
+  command overrides it; a
+  library caller sets it with `Grounded(keep_unboxed_values=True)`.
 
 ### `generation` (required for `dgml docset generate`)
 
@@ -823,7 +842,7 @@ half as much, so the stronger tier was not earning its price on this task. Set
 ```toml
 [generation]
 # Overrides (optional — the tiers cover both by default):
-label_model = "anthropic/claude-opus-5"
+label_model = "anthropic/claude-opus-5-5"
 # Anthropic extended thinking for both passes. Default "disabled".
 thinking = "adaptive"
 ```
@@ -1326,7 +1345,9 @@ things under its root `dg:chunk`:
   is a recognizable typed value, and its provenance (DGML 0.71): `dg:origin`
   boxes for its printed text, `dg:inputs` naming the elements the value used,
   and `dg:method` (`calculated` | `inferred` | `defaulted`) on a value the
-  page doesn't print. Printed text a value used that no schema field extracts
+  page doesn't print. A `calculated` value may also carry `dg:calculation`
+  (DGML 0.72), the XPath 3.1 expression it was computed with, when a custom
+  extractor returned one. Printed text a value used that no schema field extracts
   is an anonymous `<dg:chunk xml:id dg:origin>` next to the field. A 0.7
   `dg:origin="computed"` element still reads, with its `dg:href` targets as
   its inputs:
@@ -1348,7 +1369,7 @@ When `generate` ran first, `extract` adds the `dg:extraction` element alongside
 the tree (`full-extraction`); otherwise it writes a minimal `dg:chunk` holding
 only the `dg:extraction` element (`extraction`). `dgml extraction get-values`
 projects the `dg:extraction` element back to values-shape JSON
-(`{tag: {text, value?, locations?, inputs?, evidence?, method?}}`). Placing this file in the pair directory
+(`{tag: {text, value?, locations?, inputs?, evidence?, method?, calculation?}}`). Placing this file in the pair directory
 (rather than at the docset root) makes the artifact path deterministic
 and unique per file, which is what file attestation
 ([packages/dgml/src/dgml/file_attestation.py](../packages/dgml/src/dgml/file_attestation.py))

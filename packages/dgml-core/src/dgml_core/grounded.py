@@ -100,12 +100,14 @@ from .extraction_schema import (
 from .extraction_xml import (
     check_derivations,
     check_invariants,
+    clear_supplied_inputs,
     count_dropped_inputs,
     count_unnormalized_enum_values,
     drop_unboxed_values,
     embed_extraction_into,
     has_document_tree,
     standalone_extraction_doc,
+    unboxed_value_paths,
     verify_input_citations,
 )
 from .extractor import (
@@ -120,7 +122,8 @@ from .extractor import (
     make_extractor,
     output_from_json,
     output_to_json,
-    validate_extractor_output,
+    output_values,
+    validate_output_values,
 )
 from .files import FileStore
 from .llm import (
@@ -279,7 +282,7 @@ _PHASE3_GRID_REASONING_EFFORT = "medium"
 # extractions on a multi-page document (observed real-world timeouts
 # at ~13min on a 7-page ledger with reasoning=high). 30 min gives
 # the model room to think through a long table without us cutting
-# the connection.
+# the connection. The default of ``grounded.call_timeout_seconds``.
 _DEFAULT_TIMEOUT_SECONDS = 1800
 
 # Default number of files the schema-generation step samples from a
@@ -380,6 +383,18 @@ class GroundedConfig:
     # Checked by name only: a budget the model refuses fails in phase 3, after
     # the values call has been paid for, on the first page that needs grounding.
     locations_reasoning_effort: str | None = _LOCATIONS_REASONING_EFFORT
+    # Timeout of each HTTP attempt of a synchronous model call schema
+    # generation and extraction make, in seconds. It caps one attempt, not the
+    # call (a timed-out attempt is retried) nor the run: to bound a whole run,
+    # wrap it in :func:`dgml_core.time_limit`.
+    call_timeout_seconds: float = _DEFAULT_TIMEOUT_SECONDS
+    # Write a printed value grounding found no box for (without dg:origin,
+    # inputs or evidence, and, if it had either, its normalized value; listed
+    # in ``matching.kept_unboxed``) instead of dropping it. A value whose box
+    # the text layer rejected is dropped regardless. Off by default: such a
+    # value can't be checked against the page, and the page it cites may be
+    # one the file does not have.
+    keep_unboxed_values: bool = False
     # Every ``[extractors.<name>]`` table, by name, its universal keys checked
     # at load (the class is imported when a docset bound to it is extracted): the
     # custom extractors that replace the three LLM phases for the docsets bound
@@ -548,6 +563,18 @@ def load_grounded_config(
         if "locations_reasoning_effort" in sec
         else _LOCATIONS_REASONING_EFFORT
     )
+    call_timeout_raw = sec.get("call_timeout_seconds", _DEFAULT_TIMEOUT_SECONDS)
+    if (
+        not isinstance(call_timeout_raw, (int, float))
+        or isinstance(call_timeout_raw, bool)
+        or not call_timeout_raw > 0
+    ):
+        raise GroundedConfigInvalid(
+            "'grounded.call_timeout_seconds' must be a positive number if set"
+        )
+    keep_unboxed_values = sec.get("keep_unboxed_values", False)
+    if not isinstance(keep_unboxed_values, bool):
+        raise GroundedConfigInvalid("'grounded.keep_unboxed_values' must be true or false if set")
 
     extractor_configs = load_extractor_configs(workspace, merged=merged) if extractors else {}
     models = merged.get(ConfigSection.MODELS)
@@ -564,6 +591,8 @@ def load_grounded_config(
         max_tool_iters=max_tool_iters_raw,
         values_reasoning_effort=values_reasoning_effort,
         locations_reasoning_effort=locations_reasoning_effort,
+        call_timeout_seconds=float(call_timeout_raw),
+        keep_unboxed_values=keep_unboxed_values,
         extractors=extractor_configs,
         models=models if isinstance(models, dict) else {},
     )
@@ -785,7 +814,7 @@ def generate_schema_steps(
         api_base=config.schema_api_base,
         max_tokens=None,
         max_completion_tokens=_DEFAULT_MAX_COMPLETION_TOKENS,
-        timeout=_DEFAULT_TIMEOUT_SECONDS,
+        timeout=config.call_timeout_seconds,
         reasoning_effort=_DEFAULT_REASONING_EFFORT,
         workspace=workspace,
         record_usage=record_usage,
@@ -1512,6 +1541,8 @@ class _FileExtraction:
         self.extractor_tool_calls = 0
         self.extractor_usage: dict[str, Any] | None = None
         self.extractor_details: dict[str, Any] | None = None
+        #: The accepted output's tree as validated (an XML output's, converted).
+        self.extractor_values: dict[str, Any] | None = None
         self.extractor_locations = 0
         self.boxes_verified: BoxesVerified | None = None
         #: ``(extractor name, error)`` when the extractor failed and dgml fell back.
@@ -1549,6 +1580,7 @@ class _FileExtraction:
         self.located_pageless = 0
         self.dropped_unboxed_values = 0
         self.dropped_unboxed_paths: list[str] = []
+        self.kept_unboxed_paths: list[str] = []
         self.rejected_boxes = 0
         self.snapped_boxes = 0
         self.unnormalized_enums = 0
@@ -1644,18 +1676,19 @@ class _FileExtraction:
         # kept (as _run_extractor_batch does): a rejected output is not
         # recorded, and bad telemetry was dropped rather than failing the encode.
         if took and job is not None and recorded is None:
-            assert isinstance(outcome, ExtractorOutput)
-            job.record_input(
-                self.input_name(), output_to_json(self.kept_output(outcome), extractor=name)
-            )
+            job.record_input(self.input_name(), output_to_json(self.kept_output(), extractor=name))
         return took
 
-    def validate(self, output: Any) -> None:
-        """:func:`validate_extractor_output` for this file."""
+    def output_tree(self, output: Any) -> dict[str, Any]:
+        """*output*'s values tree (an XML output's, converted), checked as
+        :func:`~dgml_core.extractor.validate_extractor_output` checks it for
+        this file."""
         request = self.request
-        validate_extractor_output(
-            output, vocab=self.vocab, page_count=request.page_count, page_size=request.page_size
+        values = output_values(output, vocab=self.vocab)
+        validate_output_values(
+            values, vocab=self.vocab, page_count=request.page_count, page_size=request.page_size
         )
+        return values
 
     def take_output(self, outcome: ExtractorOutput | Exception) -> bool:
         """Take what the extractor produced for this file: validate it, record
@@ -1667,6 +1700,7 @@ class _FileExtraction:
         assert config is not None
         label = config.label
         error: Exception | None = None
+        values: dict[str, Any] | None = None
         if isinstance(outcome, Exception):
             error = outcome
             self.extractor_outcome = ExtractorOutcome.FAILED
@@ -1675,13 +1709,14 @@ class _FileExtraction:
             # when its tree is rejected and dgml falls back.
             self._take_telemetry(outcome)
             try:
-                self.validate(outcome)
+                values = self.output_tree(outcome)
             except ExtractorOutputInvalid as exc:
                 error = exc
                 self.extractor_outcome = ExtractorOutcome.INVALID
         if error is None:
-            assert isinstance(outcome, ExtractorOutput)
-            self._take_values(outcome)
+            assert values is not None
+            self.extractor_values = values
+            self._take_values(values)
             self.extractor_used = label
             self.extractor_outcome = ExtractorOutcome.OK
             self.phase1_duration = self.extractor_duration
@@ -1729,23 +1764,25 @@ class _FileExtraction:
         if self.extractor_usage is not None:
             add_partial(self.phase1_totals, {**_empty_totals(), **self.extractor_usage})
 
-    def kept_output(self, output: ExtractorOutput) -> ExtractorOutput:
-        """*output* as dgml kept it: its validated tree with the telemetry
-        :meth:`_take_telemetry` cleaned, so the job record always encodes."""
+    def kept_output(self) -> ExtractorOutput:
+        """The accepted output as dgml kept it: its validated tree (never its
+        XML) with the telemetry :meth:`_take_telemetry` cleaned, so the job
+        record always encodes."""
         return ExtractorOutput(
-            values=output.values,
+            values=self.extractor_values,
             model=self.extractor_model,
             usage=self.extractor_usage,
             stats=self.extractor_details,
             tool_calls=self.extractor_tool_calls,
         )
 
-    def _take_values(self, output: ExtractorOutput) -> None:
+    def _take_values(self, validated: dict[str, Any]) -> None:
         """Fold a validated output's tree into the run: a copy (so the
-        extractor keeps its own), through the post-processing the default path
-        runs after phase 1, into the slot :meth:`finish` reads."""
+        extractor and the job record keep the tree as validated), through the
+        post-processing the default path runs after phase 1, into the slot
+        :meth:`finish` reads."""
         self.tool_calls_total += self.extractor_tool_calls
-        values = copy.deepcopy(output.values)
+        values = copy.deepcopy(validated)
         self._postprocess_values(values)
         self.extractor_locations = sum(
             len(leaf["locations"])
@@ -1764,6 +1801,7 @@ class _FileExtraction:
             self.api_key,
             self.api_base,
             self.config.values_reasoning_effort,
+            timeout=self.config.call_timeout_seconds,
         )
 
     def phase1_steps(self) -> LLMSteps[Phase1Result]:
@@ -1844,6 +1882,7 @@ class _FileExtraction:
             api_base=self.api_base,
             max_tool_iters=self.config.max_tool_iters,
             reasoning_effort=self.config.values_reasoning_effort,
+            timeout=self.config.call_timeout_seconds,
         )
 
     def mirror_phase1(self) -> None:
@@ -1868,6 +1907,18 @@ class _FileExtraction:
         # usage row and stats sidecar still carry what phase 1 did.
         if self.phase1.refusal is not None:
             raise ValuesExtractionFailed(self.phase1.refusal)
+        # Only a custom extractor supplies ``calculation``, or an evidence
+        # item's ``value`` and ``type`` (its chunk's dg:value and xsi:type,
+        # which only a dg:calculation reads). The tool schema has none of
+        # them, so one the model added anyway is removed, not written
+        # unchecked.
+        for _path, leaf in walk_all_leaves(phase1_values):
+            leaf.pop("calculation", None)
+            evidence = leaf.get("evidence")
+            for item in evidence if isinstance(evidence, list) else []:
+                if isinstance(item, dict):
+                    item.pop("value", None)
+                    item.pop("type", None)
         self._postprocess_values(phase1_values)
         # A value read off the page but returned without locations would be
         # dropped as unverifiable; place it on the first page that prints its
@@ -1982,6 +2033,7 @@ class _FileExtraction:
             self.api_key,
             self.api_base,
             reasoning_effort=self.config.locations_reasoning_effort,
+            timeout=self.config.call_timeout_seconds,
         )
 
     def phase3_steps(
@@ -2000,6 +2052,7 @@ class _FileExtraction:
             max_tool_iters=self.config.max_tool_iters,
             totals=totals,
             reasoning_effort=self.config.locations_reasoning_effort,
+            timeout=self.config.call_timeout_seconds,
         )
 
     def fold_failed_phase3(self, page_totals: list[dict[str, Any]]) -> None:
@@ -2051,10 +2104,20 @@ class _FileExtraction:
             )
         # A printed value grounding couldn't box can't be tied to the page,
         # and a value with no box, no default and nothing it used can't be
-        # verified: drop them rather than write them with no provenance.
-        unboxed = drop_unboxed_values(final_values)
+        # verified: drop them rather than write them with no provenance. With
+        # keep_unboxed_values the first kind is written as plain printed text
+        # (its inputs and evidence go, and its value if it had either), and
+        # listed, unless verify_boxes rejected its box: the page contradicted
+        # it. A kept value may cite a page the file does not have, which
+        # phase 3 skipped (pages_out_of_range): it is no evidence it is on
+        # the page.
+        # A custom extractor's tree gets the same call; its value arrives
+        # here unboxed only when verify_boxes rejected its box, so it is
+        # dropped whatever the setting.
+        unboxed = drop_unboxed_values(final_values, keep_unboxed=self.config.keep_unboxed_values)
         self.dropped_unboxed_values = unboxed.values
         self.dropped_unboxed_paths = unboxed.paths
+        self.kept_unboxed_paths = unboxed_value_paths(final_values)
         # After grounding, so evidence that never got a box (and so emits no
         # dg:chunk) counts as dropped too.
         self.dropped_inputs = (
@@ -2103,6 +2166,9 @@ class _FileExtraction:
             mode = "extraction"
             doc = standalone_extraction_doc(final_values, vocab=self.vocab)
         workspace.blobs.put_blob(xml_key, doc.encode("utf-8"))
+        # The writer's own key (the dg:inputs an XML output supplied) is not
+        # part of the values returned, which read as the file reads back.
+        clear_supplied_inputs(final_values)
         self.outcome = UsageOutcome.OK
         # The values are already stored: telemetry failing to build must not
         # turn this into a failed extraction.
@@ -2229,6 +2295,7 @@ class _FileExtraction:
             located_pageless=self.located_pageless,
             dropped_unboxed_values=self.dropped_unboxed_values,
             dropped_unboxed_paths=self.dropped_unboxed_paths,
+            kept_unboxed_paths=self.kept_unboxed_paths,
             rejected_boxes=self.rejected_boxes,
             snapped_boxes=self.snapped_boxes,
             unnormalized_enums=self.unnormalized_enums,
@@ -2845,10 +2912,8 @@ def _run_extractor_batch(
             # it kept: a rejected output is not recorded, and bad telemetry
             # was dropped rather than failing the encode.
             if job is not None and pair in fresh_pairs:
-                assert isinstance(outcome, ExtractorOutput)
                 job.record_input(
-                    run.input_name(),
-                    output_to_json(run.kept_output(outcome), extractor=config.name),
+                    run.input_name(), output_to_json(run.kept_output(), extractor=config.name)
                 )
         elif run.fallback is not None:
             fallbacks[f"{pair[0]}/{pair[1]}"] = run.fallback
@@ -2969,6 +3034,7 @@ def _build_extraction_stats(
     located_pageless: int,
     dropped_unboxed_values: int,
     dropped_unboxed_paths: list[str],
+    kept_unboxed_paths: list[str],
     rejected_boxes: int,
     snapped_boxes: int,
     unnormalized_enums: int,
@@ -3065,6 +3131,10 @@ def _build_extraction_stats(
             # Which ones ("path=text"), so a drop is diagnosable without
             # re-running the extraction.
             "dropped_unboxed": dropped_unboxed_paths,
+            # Printed values with no box written anyway, without dg:origin
+            # (grounded.keep_unboxed_values), as "path=text".
+            "kept_unboxed_values": len(kept_unboxed_paths),
+            "kept_unboxed": kept_unboxed_paths,
             # Boxes whose words on the text layer don't read as their value:
             # moved to the one exact match on their line (snapped), or, with
             # no single match there, stripped (rejected).
@@ -3146,6 +3216,8 @@ def _phase1_llm_config(
     api_key: str | None,
     api_base: str | None,
     reasoning_effort: str | None = _VALUES_REASONING_EFFORT,
+    *,
+    timeout: float = _DEFAULT_TIMEOUT_SECONDS,
 ) -> LLMConfig:
     """The request config for every phase-1 turn.
 
@@ -3166,7 +3238,7 @@ def _phase1_llm_config(
         max_tokens=None,
         max_completion_tokens=_DEFAULT_MAX_COMPLETION_TOKENS,
         temperature=_DEFAULT_VALUES_TEMPERATURE,
-        timeout=_DEFAULT_TIMEOUT_SECONDS,
+        timeout=timeout,
         reasoning_effort=reasoning_effort,
     )
 
@@ -3177,6 +3249,7 @@ def _phase3_llm_config(
     api_base: str | None,
     *,
     reasoning_effort: str | None,
+    timeout: float = _DEFAULT_TIMEOUT_SECONDS,
 ) -> LLMConfig:
     """The request config for a phase-3 page call.
 
@@ -3194,7 +3267,7 @@ def _phase3_llm_config(
         max_tokens=None,
         max_completion_tokens=_DEFAULT_MAX_COMPLETION_TOKENS,
         temperature=_DEFAULT_VALUES_TEMPERATURE,
-        timeout=_DEFAULT_TIMEOUT_SECONDS,
+        timeout=timeout,
         reasoning_effort=reasoning_effort,
     )
 
@@ -3369,6 +3442,7 @@ def phase3_page_steps(
     max_tool_iters: int,
     totals: dict[str, Any] | None = None,
     reasoning_effort: str | None,
+    timeout: float = _DEFAULT_TIMEOUT_SECONDS,
 ) -> LLMSteps[_Phase3PageResult]:
     """Phase 3 for ONE page, as an :data:`~dgml_core.llm.LLMSteps` generator.
 
@@ -3455,6 +3529,7 @@ def phase3_page_steps(
         api_key,
         api_base,
         reasoning_effort=_PHASE3_GRID_REASONING_EFFORT if normalized else reasoning_effort,
+        timeout=timeout,
     )
     forced_tool_choice = {
         "type": "function",
@@ -4350,6 +4425,7 @@ def phase1_steps(
     api_base: str | None,
     max_tool_iters: int,
     reasoning_effort: str | None = _VALUES_REASONING_EFFORT,
+    timeout: float = _DEFAULT_TIMEOUT_SECONDS,
 ) -> LLMSteps[Phase1Result]:
     """Phase 1 for ONE file, as an :data:`~dgml_core.llm.LLMSteps` generator.
 
@@ -4421,6 +4497,7 @@ def phase1_steps(
                         vocab=vocab,
                         counters=run.counters,
                         reasoning_effort=reasoning_effort,
+                        timeout=timeout,
                         page_offset=part.first_page - 1 if part is not None else 0,
                     )
                 )
@@ -4687,6 +4764,7 @@ def _phase1_attempt_steps(
     chunked: bool = False,
     permissive: bool = False,
     reasoning_effort: str | None = _VALUES_REASONING_EFFORT,
+    timeout: float = _DEFAULT_TIMEOUT_SECONDS,
     page_offset: int = 0,
 ) -> LLMSteps[tuple[dict[str, Any], int, int]]:
     """One phase-1 attempt: a multi-turn loop until the model finishes submitting.
@@ -4768,7 +4846,7 @@ def _phase1_attempt_steps(
     # they get "required" and can never end a turn without a tool call.
     # ``reasoning_effort`` is that constant unless the workspace set
     # ``grounded.values_reasoning_effort`` (``None`` = send none).
-    llm_config = _phase1_llm_config(model, api_key, api_base, reasoning_effort)
+    llm_config = _phase1_llm_config(model, api_key, api_base, reasoning_effort, timeout=timeout)
 
     tool_calls_run = 0
     chunk_calls = 0
@@ -5075,7 +5153,13 @@ def _normalized_evidence(raw: Any) -> list[dict[str, Any]]:
     locations}``: non-empty verbatim ``text`` and a page to ground it on —
     the tool's flat ``page_number``, or a ``locations`` list. Anything else
     can't be grounded, so it can't become a ``dg:chunk`` a verifier could
-    crop."""
+    crop.
+
+    An item's string ``value`` and ``type`` are kept: the ``dg:value`` and
+    ``xsi:type`` of its chunk, which a ``dg:calculation`` reads in place of
+    the text. A custom extractor returns them; phase 1's tool schema has
+    neither, and ``after_phase1`` removes any the model added before this
+    runs."""
     if not isinstance(raw, list):
         return []
     out: list[dict[str, Any]] = []
@@ -5099,7 +5183,8 @@ def _normalized_evidence(raw: Any) -> list[dict[str, Any]]:
             # An empty or unusable ``locations`` must not hide the flat page.
             pages = [{"page_number": item["page_number"]}]
         if pages:
-            out.append({"text": text, "locations": pages})
+            typed = {k: item[k] for k in ("value", "type") if isinstance(item.get(k), str)}
+            out.append({"text": text, "locations": pages, **typed})
     return out
 
 
@@ -5119,7 +5204,8 @@ def _normalize_leaf_provenance(values: Any) -> int:
     * ``inputs`` is a non-empty list of strings, or absent;
     * ``evidence`` (printed text the value used that the schema doesn't
       extract) is a non-empty list of ``{text, locations}`` items, each with
-      a page to ground on, or absent;
+      a page to ground on (and its string ``value`` and ``type``, if any),
+      or absent;
     * ``method`` is one of ``calculated``/``inferred``/``defaulted``, or absent;
     * a leaf with at least one usable location is printed (in full, or in part
       when it also has ``inputs``) and never carries a ``method``;

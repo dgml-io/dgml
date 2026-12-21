@@ -60,6 +60,7 @@ or after a command group (`dgml docset --format text list`).
 | `--format`       | `json` (default) or `text`. |
 | `--verbose`      | Emit informational diagnostics (INFO-level log lines) to stderr: hybrid text-mode warnings (digital/OCR conflicts, OCR misses) and the per-page merge summary, per-page style-annotation failures, workspace-upgrade notices, and the `docset generate` pipeline's progress lines. Off by default, so stderr carries only error envelopes and warnings. `DGML_DEBUG=1` in the environment has the same effect (plus the full traceback on an uncaught error, which `--verbose` also shows). |
 | `--debug`        | Keep intermediate debug files in the workspace **and** record LLM cost/token telemetry to `<workspace>/usage.jsonl`. Off by default, so only final files (and the small functional cache the next run reloads) are kept. With `--debug` off: no `usage.jsonl` rows are written for **any** operation (classify, cluster, transcribe, label, links, schema/value extraction, hybrid merge); `docset generate` skips the debug-only `cache/` artifacts (raw LLM dumps, `*.concept.xml`/`*.semantic.xml`, prompt listings) and `coverage_report.json`; the in-place grounding pass skips the `<stem>.dgml.grounding_stats.json` sidecar; and a value extraction skips the per-file `extraction_stats.json`. The functional `cache/` files (`*_blocks.json`, `label_*_cNN_raw.json`, `concept_roster.json`) are **always** written — incremental generation reloads them. Pass `--debug` to retain the debug artifacts and log usage. (Coverage summaries still print on stderr under `--verbose` either way.) `--debug` does not change log output — log verbosity is `--verbose` / `DGML_DEBUG=1`. In the library these are separate switches, all off by default: `debug` keeps the generation artifacts, `write_stats` the stats files, and `record_usage` logs usage. |
+| `--time-limit DURATION` | Stop the command once this much time has passed — seconds (`780`) or a duration (`90s`, `13m`, `2h`; at most `30d`). One limit covers the whole command, however many model calls it makes: each call gets only the time left (its timeout is capped at it, the provider SDK's own retries are turned off, and a failed call is retried only when the time left covers the backoff), so no request is still running — and billing — when the limit passes. The command then fails with `TIME_LIMIT_EXCEEDED` instead of soft-failing the file it was on; whatever earlier files wrote stays written. Set it below an outer limit you run under (a container function's, a job scheduler's) so the command stops cleanly before being killed mid-request. Not bounded: work that makes no model call (OCR, page rendering, storage) and a `--batch` run's wait on the provider, which has `--batch-deadline`; a `--batch` job stopped by the limit is kept for `dgml batch resume`, like an interrupted one. Default: no limit. A bad value is `INVALID_ARGUMENT`. In the library: `with dgml_core.time_limit(seconds): …`. |
 
 ## Workspace commands
 
@@ -1399,7 +1400,7 @@ Payload: each step's normal payload, or a `skipped` reason, under `steps`:
 {
   "docset_id": "o8vr8rs488vg",
   "steps": {
-    "schema":   {"docset_id": "o8vr8rs488vg", "schema_format": "rnc", "schema": "...", "from_file_ids": ["..."], "model": "anthropic/claude-opus-5"},
+    "schema":   {"docset_id": "o8vr8rs488vg", "schema_format": "rnc", "schema": "...", "from_file_ids": ["..."], "model": "anthropic/claude-opus-5-5"},
     "generate": {"docset_id": "o8vr8rs488vg", "summary": {"total": 12, "converted": 12, "skipped": 0, "failed": 0}, "...": "the docset generate payload"},
     "extract":  {"docset_id": "o8vr8rs488vg", "summary": {"total": 12, "ok": 12, "failed": 0}, "...": "the multi-file extraction payload"}
   }
@@ -1506,7 +1507,12 @@ Two formats are involved:
 The LLM is configurable like every other model-using command — via the
 `grounded` section of the workspace `config.toml` (`schema_model`,
 `values_model`, `values_reasoning_effort`, `locations_reasoning_effort`, API
-keys, `max_tool_iters`), with per-call overrides on the commands below.
+keys, `max_tool_iters`, `call_timeout_seconds`), with per-call overrides on the
+commands below (`call_timeout_seconds` is config-only; the global `--time-limit`
+bounds a whole command).
+`keep_unboxed_values` (under "Value provenance" below) has no per-call
+override either: it is set in the `[grounded]` table, or by a library caller
+with `Grounded(keep_unboxed_values=True)`.
 
 ### `dgml extraction generate-schema <docset_id> [--from-file ID ...] [--schema-model M] [--batch]`
 
@@ -1537,7 +1543,7 @@ lists every requested file.
   "schema_format": "rnc",
   "schema": "namespace dg = \"http://dgml.io/ns/dg#\"\n...",
   "from_file_ids": ["5kqt9r5fowno"],
-  "model": "anthropic/claude-opus-5"
+  "model": "anthropic/claude-opus-5-5"
 }
 ```
 
@@ -1582,8 +1588,8 @@ Accepted JSON dialects (all convert to the same RNC):
   system): a root `$ref`, local `$defs`/`definitions` `$ref`s (sibling
   annotation keys merge over the target), `title` as the DGML element name,
   and leaves recognized *structurally* — an object whose properties are a
-  subset of `{text, value, locations, inputs, evidence, method}` (or the 0.7
-  `derived_from`/`computed`) with `text` present is a leaf, its `value`
+  subset of `{text, value, locations, inputs, evidence, method, calculation}`
+  (or the 0.7 `derived_from`/`computed`) with `text` present is a leaf, its `value`
   subschema mapped to the field type (`enum` list → value enumeration;
   `format: date` / `type: integer` / `boolean` / `number` / a plain-decimal
   `pattern` → the XSD datatype).
@@ -1806,14 +1812,15 @@ the same reads from `dgml_core.get_extracted_values` and `dgml_core.read_dgml`.
 
 #### Value provenance (DGML 0.71)
 
-Every leaf says where its value came from, with up to three keys that mirror
-three XML attributes:
+Every leaf says where its value came from, with keys that mirror XML
+attributes:
 
 | JSON | XML | Question it answers |
 | --- | --- | --- |
 | `locations` | `dg:origin` | Where is the element's own text printed? (boxes only) |
 | `inputs` (+ `evidence`) | `dg:inputs` | Which elements did the value use? |
 | `method` | `dg:method` | How was a value the page doesn't print produced? `calculated`, `inferred` or `defaulted` |
+| `calculation` | `dg:calculation` | With which XPath 3.1 expression was a `calculated` value computed from its inputs? Optional (DGML 0.72) |
 
 That gives four cases:
 
@@ -1860,6 +1867,24 @@ Inputs that named a dropped value are dropped too, and array indices after it
 are renumbered; a value left with nothing it used is dropped in turn. Each
 dropped value is listed as `"path=text"` in `matching.dropped_unboxed`
 (unsupported ones marked `(unsupported)`).
+
+With `grounded.keep_unboxed_values = true`, a printed value left with no box is
+written anyway, without `dg:origin`, and listed as `"path=text"` in
+`matching.kept_unboxed` (counted in `matching.kept_unboxed_values`). It is
+written as plain printed text: a value printed in part loses its `inputs` and
+`evidence` (counted in `matching.dropped_inputs`), since with `dg:inputs` and
+no `dg:origin` it would read as an inferred judgment, and its normalized value
+too (what completed it may have supplied part of it, such as a year the page
+didn't print), so `dg:value` is normalized from the printed text alone. A value
+whose box the text-layer check rejected (counted in `matching.rejected_boxes`)
+is still dropped: the page's own words contradicted it. On a scanned page, where
+grounding can miss most boxes, that keeps the values phase 1 read; nothing in
+the XML ties them to the page. A kept value names a page and no box, and that
+page may be one the file does not have (phase 3 skips it, counted in
+`phases.phase3.pages_out_of_range`, and the value stays unboxed), so a kept
+value is not evidence it was found on the page. The setting does not reach a
+custom extractor's values: one arrives with no box only when the text-layer
+check rejected its box, and that value is dropped either way.
 
 A value printed in part keeps its boxes **and** names its inputs, so one
 element holds the whole fact:
@@ -1915,6 +1940,47 @@ Every element an input names gets a matching `xml:id`. An `evidence` item
 becomes an anonymous `dg:chunk` (its boxes and printed text) just ahead of the
 field that uses it. `dg:itemprop`/`dg:href` are semantic links only and never
 carry provenance.
+
+**`calculation` (DGML 0.72).** A `calculated` value may state the XPath 3.1
+expression it was computed with. `$in` is the sequence of its inputs, in
+`dg:inputs` order:
+
+```json
+{
+  "InvoiceTotal": {
+    "text": "$349.85",
+    "value": "349.85",
+    "method": "calculated",
+    "inputs": ["LineItems[0].Amount", "LineItems[1].Amount"],
+    "calculation": "sum($in)"
+  }
+}
+```
+
+```xml
+<docset:InvoiceTotal xsi:type="decimal" dg:value="349.85"
+    dg:inputs="#line-items-0-amount; #line-items-1-amount"
+    dg:method="calculated" dg:calculation="sum($in)">$349.85</docset:InvoiceTotal>
+```
+
+- `get-values` returns `calculation` on every leaf whose element carries
+  `dg:calculation`. The key is optional and new in the JSON output; a leaf
+  without the attribute is unchanged.
+- Extraction writes `dg:calculation` only when a
+  [custom extractor](custom-extractors.md) returns the key. dgml's own
+  pipeline never produces one.
+- It is written only on an element that carries `dg:method="calculated"`,
+  and only while every input the expression was written against is written
+  too. Where dgml drops one, or cannot keep an input's `xml:id`, the value is
+  written without `dg:calculation`.
+- The expression reads each input's typed value, so an `evidence` item may
+  carry `value` and `type`: the `dg:value` and `xsi:type` of its `dg:chunk`
+  (`{"text": "$118.92", "locations": [...], "value": "118.92", "type":
+  "decimal"}`). `get-values` returns the two keys on an item whose chunk has
+  the attributes. They are optional and new in the JSON output; an item
+  without them is unchanged.
+- dgml writes the expression as returned. It does not evaluate it or check it
+  against `dg:inputs`.
 
 **Reading 0.7 files.** DGML 0.7 wrote an unprinted value as
 `dg:origin="computed"` plus `dg:itemprop="computedFrom"`/`dg:href`. Those
@@ -2049,7 +2115,9 @@ values calculated from `evidence` text are not recomputed). It also counts
 written), and
 `repaired_inputs` (inputs re-pointed to where their cited text matched), and
 `dropped_unboxed_values` (printed values no box was found for, which are not
-written; `dropped_unboxed` lists each as `"path=text"`), `snapped_boxes` and `rejected_boxes` (boxes whose words on the text
+written; `dropped_unboxed` lists each as `"path=text"`), `kept_unboxed_values`
+and `kept_unboxed` (the same, written anyway under
+`grounded.keep_unboxed_values`), `snapped_boxes` and `rejected_boxes` (boxes whose words on the text
 layer didn't read as their value: moved to the exact match on their line, or
 stripped). The first four replace 0.7's
 `computed_fields` and `dropped_refs`. The top-level
@@ -2422,7 +2490,7 @@ Configure the model via the `classification` section in
 
 | Field | Required | Meaning |
 |---|---|---|
-| `model` | yes | `<provider>/<model>` in [litellm](https://docs.litellm.ai/docs/providers) form — e.g. `gemini/gemini-3.5-flash-lite`, `anthropic/claude-opus-5`, `openai/gpt-4o`. |
+| `model` | yes | `<provider>/<model>` in [litellm](https://docs.litellm.ai/docs/providers) form — e.g. `gemini/gemini-3.5-flash-lite`, `anthropic/claude-opus-5-5`, `openai/gpt-4o`. |
 | `max_pages` | no (default `3`) | How many rendered page images (`page_images/page_1.{png,jpg}` …) to send to the LLM. Cap is per-classification cost: 1 is the cheap setting, 4+ is the thorough one. |
 | `naming_attempts` | no (default `1`) | How many independent proposals to request when naming a *newly clustered* DocSet (`dgml cluster`, not per-file `--auto-classify`). At `1` the single proposal is used as-is. At `2`+ the name the plurality of attempts agreed on wins, and that share is reported as the file's `naming_confidence` — a 3-of-3 agreement is safe to accept unreviewed, a 2-1 split is worth a look. Costs tokens linearly, so raise it only for runs where a wrong DocSet name is expensive to undo. |
 | `api_key` | no | Optional literal API key. Use only on per-developer workspaces (config.toml isn't checked in). Mutually exclusive with `api_key_env`. |
@@ -3569,6 +3637,7 @@ envelope). **Hard** = emitted as the stderr `error` envelope with exit `1`;
 | `PDF_CONFIG_INVALID` | hard | The `pdf` config section is malformed (unknown provider or stray key). |
 | `PDF_SLICE_FAILED` | soft | A PDF page-slice operation failed during generation (bad page range, or a backend error). |
 | `TEXT_EXTRACTION_FAILED` | soft | pdfminer.six extracted no digital text; recorded (`text_extraction_error`). |
+| `TIME_LIMIT_EXCEEDED` | hard | The command's `--time-limit` (the library's `dgml_core.time_limit`) ran out: no time was left for the next model call, or to retry one that failed. Nothing is left running; files finished before it keep what they wrote, and a `--batch` job is kept for `dgml batch resume`. Raised as `dgml_core.TimeLimitExceeded`, a `BaseException` (like `BatchPending`), so per-file `except Exception` handlers do not swallow it. |
 | `CORRUPT_METADATA` | hard / soft | A `file.json`/`docset.json` is not valid JSON (also reported by `dgml check`). |
 | `STORAGE_CONFIG_INVALID` | hard | A `[storage]` / `[storage.<name>]` table is malformed, or `--storage NAME` names a service that isn't configured. (A workspace with **no** config reports `WORKSPACE_NOT_INITIALIZED` instead — having a config is what being a workspace means.) |
 | `STORAGE_PROVIDER_UNRESOLVABLE` | hard | A storage `provider` dotted path (`module:Class`) can't be imported/resolved. |
