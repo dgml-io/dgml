@@ -29,7 +29,7 @@ from unittest.mock import patch
 
 import pytest
 from dgml.cli import main
-from dgml_core import layout
+from dgml_core import ExtractionRequest, ExtractorConfig, ExtractorOutput, ValueExtractor, layout
 from dgml_core.conversion import ConverterConfig, DocConverter
 from dgml_core.docsets import DocSetStore
 from dgml_core.errors import FileNotFound, InvalidArgument
@@ -3725,31 +3725,6 @@ def test_docset_generate_duplicate_filename_fails(
     mock_batch.assert_not_called()
 
 
-def test_load_schema_roster_errors(tmp_path: Path) -> None:
-    """_load_schema_roster rejects missing files, non-object/invalid JSON, and
-    rosters that sanitize to no usable concepts — all as InvalidArgument."""
-    from dgml.cli import _load_schema_roster
-    from dgml_core.errors import InvalidArgument
-
-    with pytest.raises(InvalidArgument):
-        _load_schema_roster(tmp_path / "missing.json")
-
-    arr = tmp_path / "arr.json"
-    arr.write_text("[1, 2, 3]", encoding="utf-8")
-    with pytest.raises(InvalidArgument):
-        _load_schema_roster(arr)
-
-    bad = tmp_path / "bad.json"
-    bad.write_text("{not valid json", encoding="utf-8")
-    with pytest.raises(InvalidArgument):
-        _load_schema_roster(bad)
-
-    junk = tmp_path / "junk.json"
-    junk.write_text(json.dumps({"###": "x", "!!!": "y"}), encoding="utf-8")
-    with pytest.raises(InvalidArgument):
-        _load_schema_roster(junk)
-
-
 # ---------------------------------------------------------------------------
 # `dgml file add <directory>` — bulk ingest (Option A)
 # ---------------------------------------------------------------------------
@@ -3857,6 +3832,9 @@ def test_file_add_directory_gathers_configured_pptx(
     (src / "deck.pptx").write_bytes(b"PK\x03\x04 not really a pptx")
     (src / "OLD.PPT").write_bytes(b"\xd0\xcf\x11\xe0 not really a ppt")
     (src / "notes.docx").write_bytes(b"PK\x03\x04 not really a docx")
+    # Office lock file and macOS AppleDouble sidecar: never gathered.
+    (src / "~$deck.pptx").write_bytes(b"\x05user")
+    (src / "._deck.pptx").write_bytes(b"\x00\x05\x16\x07")
 
     rc = main(_ws_args(ws) + ["file", "add", str(src)])
     assert rc == 0
@@ -3872,6 +3850,36 @@ def test_file_add_directory_gathers_configured_pptx(
         assert entry["file"]["page_count"] == 1
         assert entry["file"]["pdf_converter"] == "fixed-pdf"
         assert (ws / layout.file_pdf_key(entry["file"]["id"], name)).is_file()
+
+
+@pytest.mark.parametrize("root_name", ["src", ".inbox"])
+def test_gather_skips_hidden_paths_and_lock_files(tmp_path: Path, root_name: str) -> None:
+    """A directory gather skips hidden files and directories below the root and
+    Office `~$` lock files; a hidden root itself is still gathered from."""
+    from dgml.cli import _gather_pdfs
+
+    root = tmp_path / root_name
+    for rel in (
+        "a.pdf",
+        "~$b.docx",
+        "._a.pdf",
+        ".hidden.pdf",
+        "sub/c.pdf",
+        "sub/~$d.docx",
+        "sub/._c.pdf",
+        "sub/.cache/x.pdf",
+        ".hidden/b.pdf",
+        ".Trashes/c.pdf",
+    ):
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_bytes(b"x")
+    suffixes = frozenset({".pdf", ".docx"})
+
+    assert _gather_pdfs(root, recursive=False, suffixes=suffixes) == [root / "a.pdf"]
+    assert _gather_pdfs(root, recursive=True, suffixes=suffixes) == [
+        root / "a.pdf",
+        root / "sub" / "c.pdf",
+    ]
 
 
 class _SpreadsheetOnlyConverter(_FixedPdfConverter):
@@ -3909,6 +3917,58 @@ def test_file_add_directory_refuses_a_family_on_the_wrong_converter(
     err = _read_stderr(capsys)["error"]
     assert err["code"] == "CONVERSION_CONFIG_INVALID"
     assert "does not handle '.pptx'" in err["message"]
+    assert not (ws / "files").exists() or not any((ws / "files").iterdir())
+
+
+def _write_extension_keyed_conversion(ws: Path) -> None:
+    """Append the dgml-io/dgml#274 mistake to the workspace config: a converter
+    under ``conversion.doc`` (an extension) rather than ``conversion.docx``."""
+    conversion = {"doc": {"provider": "translators_pdf.libreoffice:LibreOfficeConverter"}}
+    with (ws / "config.toml").open("a", encoding="utf-8") as fh:
+        fh.write("\n" + dump_toml({"conversion": conversion}) + "\n")
+
+
+def test_file_add_rejects_extension_as_conversion_family(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A `.doc` added under `[conversion.doc]` is a CONVERSION_CONFIG_INVALID that
+    names the right key, not UNSUPPORTED_FILE_TYPE as if nothing were configured
+    (dgml-io/dgml#274). No record is created."""
+    ws = tmp_path / "ws"
+    _init_ws(ws)
+    capsys.readouterr()
+    _write_extension_keyed_conversion(ws)
+    src = tmp_path / "report.doc"
+    src.write_bytes(b"\xd0\xcf\x11\xe0 not really a doc")
+
+    rc = main(_ws_args(ws) + ["file", "add", str(src)])
+    assert rc != 0
+    err = _read_stderr(capsys)["error"]
+    assert err["code"] == "CONVERSION_CONFIG_INVALID"
+    assert "unknown conversion family 'doc'" in err["message"]
+    assert "'.doc' files are configured under conversion.docx" in err["message"]
+    assert not (ws / "files").exists() or not any((ws / "files").iterdir())
+
+
+def test_file_add_directory_rejects_extension_as_conversion_family(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A folder add under `[conversion.doc]` fails up front rather than silently
+    skipping every `.doc` as an unconfigured type (dgml-io/dgml#274)."""
+    ws = tmp_path / "ws"
+    _init_ws(ws)
+    capsys.readouterr()
+    _write_extension_keyed_conversion(ws)
+    src = tmp_path / "docs"
+    src.mkdir()
+    (src / "report.doc").write_bytes(b"\xd0\xcf\x11\xe0 not really a doc")
+    _write_text_pdf(src / "a.pdf", ["Page one"])
+
+    rc = main(_ws_args(ws) + ["file", "add", str(src)])
+    assert rc != 0
+    err = _read_stderr(capsys)["error"]
+    assert err["code"] == "CONVERSION_CONFIG_INVALID"
+    assert "unknown conversion family 'doc'" in err["message"]
     assert not (ws / "files").exists() or not any((ws / "files").iterdir())
 
 
@@ -4570,6 +4630,36 @@ def test_docset_generate_preflight_rejects_missing_api_key(
         rc = main(_ws_args(ws_root) + ["docset", "generate", ds_id, "--no-coverage"])
     assert rc == 1
     assert _read_stderr(capsys)["error"]["code"] == "AUTH_ERROR"
+    mock_batch.assert_not_called()
+
+
+def test_docset_generate_preflight_rejects_extension_as_conversion_family(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Pre-flight: a `[conversion.doc]` table (an extension, not a family) is
+    CONVERSION_CONFIG_INVALID before any transcription, even though every file
+    in the DocSet is a PDF and nothing would have been converted
+    (dgml-io/dgml#274)."""
+    ws_root = tmp_path / "ws"
+    ds_id = _seed_docset_with_one_file(ws_root, capsys)
+    Workspace(root=ws_root).config_path.write_text(
+        dump_toml(
+            {
+                "generation": {
+                    "model": "anthropic/claude-haiku-5-5",
+                    "label_model": "anthropic/claude-sonnet-4-6",
+                },
+                "conversion": {"doc": {"provider": "translators_pdf.libreoffice:LibreOffice"}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    with patch("dgml_core.generation.convert_batch") as mock_batch:
+        rc = main(_ws_args(ws_root) + ["docset", "generate", ds_id, "--no-coverage"])
+    assert rc == 1
+    err = _read_stderr(capsys)["error"]
+    assert err["code"] == "CONVERSION_CONFIG_INVALID"
+    assert "unknown conversion family 'doc'" in err["message"]
     mock_batch.assert_not_called()
 
 
@@ -5503,143 +5593,6 @@ def test_discover_cases(tmp_path: Path) -> None:
     assert not failed, "\n".join(f"  FAIL [{r['description']}]: {r['message']}" for r in failed)
 
 
-def test_load_schema_seed_json_builds_roster_and_parent_map(tmp_path: Path) -> None:
-    from dgml.cli import _load_schema_seed
-
-    p = tmp_path / "schema.json"
-    p.write_text(
-        json.dumps(
-            {
-                "tags": {
-                    "PartyInformation": {
-                        "name": "PartyInformation",
-                        "role": "party block",
-                        "kind": "section",
-                    },
-                    "PartyAddress": {
-                        "name": "PartyAddress",
-                        "role": "address",
-                        "parent_role": "PartyInformation",
-                    },
-                    "OrderDate": {"name": "OrderDate", "role": "order date"},
-                }
-            }
-        ),
-        encoding="utf-8",
-    )
-    schema, parent_map, _notes = _load_schema_seed(p)
-    assert {"PartyInformation", "PartyAddress", "OrderDate"} <= set(schema.tags)
-    assert schema.tags["PartyAddress"].role == "address"
-    assert schema.tags["PartyInformation"].kind == "section"  # fidelity kept, not flattened
-    assert parent_map["PartyAddress"] == "PartyInformation"  # via parent_role
-    assert "OrderDate" not in parent_map  # top-level, no container
-
-
-def test_load_schema_seed_accepts_rnc(tmp_path: Path) -> None:
-    """--schema-path also accepts the lossless full-schema.rnc render — the
-    `# Field: value` comment contract reconstructs the same roster/parent_map."""
-    from dgml.cli import _load_schema_seed
-
-    p = tmp_path / "full-schema.rnc"
-    p.write_text(
-        "# " + "-" * 20 + "\n"
-        '# Description: "party block"\n'
-        "# Kind: section\n"
-        "PartyInformation = element PartyInformation {\n  common.atts,\n"
-        "  mixed { any.docset* }\n}\n\n"
-        "# " + "-" * 20 + "\n"
-        '# Description: "address"\n'
-        "# Kind: inline\n"
-        "# Parent: PartyInformation\n"
-        "PartyAddress = element PartyAddress {\n  common.atts,\n  text\n}\n",
-        encoding="utf-8",
-    )
-    schema, parent_map, _notes = _load_schema_seed(p)
-    assert {tag.name: tag.role for tag in schema.tags.values()} == {
-        "PartyInformation": "party block",
-        "PartyAddress": "address",
-    }
-    assert parent_map == {"PartyAddress": "PartyInformation"}
-
-
-def test_load_schema_seed_accepts_a_plain_tag_list(tmp_path: Path) -> None:
-    """Form A — one bare tag name per line, `#` comments and blanks ignored.
-
-    Names are taken VERBATIM: `Notes` and `Details` survive (`sanitize_concept`
-    would fold both to ''), and only XML validity is enforced, which turns
-    `Line Items` into `Line_Items` and says so in the notes."""
-    from dgml.cli import _load_schema_seed
-
-    p = tmp_path / "tags.txt"
-    p.write_text(
-        "# Liquor distribution purchase orders\n\nCustomerName\nNotes\n"
-        "Details\nLine Items\nAgreementSummary\n",
-        encoding="utf-8",
-    )
-    schema, parent_map, notes = _load_schema_seed(p)
-    assert list(schema.tags) == [
-        "CustomerName",
-        "Notes",
-        "Details",
-        "Line_Items",
-        "AgreementSummary",
-    ]
-    assert all(tag.kind == "inline" for tag in schema.tags.values())
-    assert parent_map == {}
-    assert any("Line Items" in note and "Line_Items" in note for note in notes)
-    assert any("kind=inline" in note for note in notes)
-
-
-def test_load_schema_seed_accepts_a_name_to_description_mapping(tmp_path: Path) -> None:
-    """Form B — the recommended shape. Previously rejected outright."""
-    from dgml.cli import _load_schema_seed
-
-    p = tmp_path / "schema.json"
-    p.write_text(
-        json.dumps({"BuyerName": "bill-to org", "OrderDate": "date the order was placed"}),
-        encoding="utf-8",
-    )
-    schema, parent_map, _notes = _load_schema_seed(p)
-    assert {n: t.role for n, t in schema.tags.items()} == {
-        "BuyerName": "bill-to org",
-        "OrderDate": "date the order was placed",
-    }
-    assert parent_map == {}
-
-
-def test_load_schema_seed_rejects_ambiguous_input(tmp_path: Path) -> None:
-    """What cannot be read UNAMBIGUOUSLY fails at load, never as a tag that
-    quietly failed to appear in the output hours later."""
-    from dgml.cli import _load_schema_seed
-    from dgml_core.errors import InvalidArgument
-
-    def _reject(name: str, text: str) -> str:
-        p = tmp_path / name
-        p.write_text(text, encoding="utf-8")
-        with pytest.raises(InvalidArgument) as excinfo:
-            _load_schema_seed(p)
-        return str(excinfo.value)
-
-    # A `key: value` file (YAML, or Form B written as text) would otherwise
-    # load as tags named "concepts_" and "BuyerName__bill-to_org".
-    assert "':'" in _reject("seed.txt", "concepts:\n  BuyerName: bill-to org\n")
-    # Two names that differ only in case/punctuation are one tag, twice.
-    assert "differ only in case" in _reject("dup.txt", "BuyerName\nbuyer_name\n")
-    # A kind outside VALID_KINDS is a typo, not a silent coercion to `inline`.
-    assert "kind" in _reject("k.json", json.dumps({"tags": {"A": {"role": "x", "kind": "field"}}}))
-    # A parent_role naming a tag that does not exist would synthesize a
-    # container outside the vocabulary.
-    assert "parent_role" in _reject(
-        "p.json", json.dumps({"tags": {"A": {"role": "x", "parent_role": "Nope"}}})
-    )
-    # An empty `tags` map, and a JSON array (neither form).
-    assert "no tags" in _reject("e.json", json.dumps({"tags": {}}))
-    assert "array" in _reject("a.json", json.dumps(["A", "B"]))
-
-    with pytest.raises(InvalidArgument):
-        _load_schema_seed(tmp_path / "missing.json")
-
-
 # ---------------------------------------------------------------------------
 # `dgml extraction` — schema-driven value extraction
 # ---------------------------------------------------------------------------
@@ -5934,16 +5887,21 @@ def test_extraction_generate_schema_no_files(
     mock_completion.assert_not_called()
 
 
+@pytest.mark.parametrize("broken_extractor", [False, True])
 def test_extraction_generate_schema_happy_path(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], broken_extractor: bool
 ) -> None:
     """generate-schema renders the LLM's typed field tree straight to RNC and
     stores it — datatypes preserved, no JSON Schema hop. The sample PDF is placed
-    directly (no ghostscript needed for schema-gen)."""
+    directly (no ghostscript needed for schema-gen). It never reads
+    `[extractors]`, so a broken table there does not fail it."""
     ws = tmp_path / "ws"
     _init_ws(ws)
     capsys.readouterr()
     _write_grounded_config(ws)
+    if broken_extractor:
+        with Workspace(root=ws).config_path.open("a", encoding="utf-8") as fh:
+            fh.write('\n[extractors.broken]\nprovider = "no.such.module:Nope"\n')
     ds_id = _new_docset(ws, capsys)
 
     # Seed a file record and its source PDF where generation expects it
@@ -6213,6 +6171,309 @@ def test_extraction_extract_records_usage_under_debug(
     assert stats is not None and stats["outcome"] == "ok"
 
 
+class CliFakeExtractor(ValueExtractor):
+    """A custom extractor the CLI tests point ``[extractor] provider`` at: boxes
+    ``VendorName`` on the seeded page, or fails the file ids in ``failing``."""
+
+    name: ClassVar[str] = "clifake"
+    config_fields: ClassVar[frozenset[str]] = frozenset()
+    failing: ClassVar[set[str]] = set()
+
+    @classmethod
+    def parse_config(cls, config: ExtractorConfig) -> ExtractorConfig:
+        return config
+
+    def __init__(self, config: ExtractorConfig) -> None:
+        self.config = config
+
+    def extract(self, request: ExtractionRequest) -> ExtractorOutput:
+        if request.file_id in self.failing:
+            raise RuntimeError("fake extractor failed")
+        return ExtractorOutput(
+            values={
+                "VendorName": {
+                    "text": "Acme",
+                    "locations": [{"page_number": 1, "bounding_box": [10, 10, 60, 30]}],
+                }
+            },
+            model="fake-model",
+        )
+
+
+def _seed_page_text_with_words(ws: Path, fid: str) -> None:
+    """A text layer printing "Acme" where the fake extractor boxes it, so the
+    box verification (which reads the page size) keeps the box."""
+    Workspace(root=ws).blobs.put_blob(
+        layout.file_page_text_key(fid, 1),
+        json.dumps(
+            {
+                "file_id": fid,
+                "page": 1,
+                "width": 1000,
+                "height": 1000,
+                "words": [{"t": "Acme", "l": [10, 10, 60, 30]}],
+            }
+        ).encode(),
+    )
+
+
+def _install_cli_extractor(
+    ws: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    fallback: bool | None = None,
+    values_model: str = "gemini/gemini-3.1-pro-preview",
+) -> str:
+    """Write a `[grounded]` plus `[extractors.<CLI_EXTRACTOR>]` config naming
+    the fake extractor above (resolved by its dotted path), and return that
+    path. Bind a docset to it with :func:`_bind_cli_extractor`."""
+    monkeypatch.setattr(CliFakeExtractor, "failing", set())
+    provider = f"{__name__}:CliFakeExtractor"
+    extractor: dict[str, Any] = {"provider": provider}
+    if fallback is not None:
+        extractor["fallback"] = fallback
+    Workspace(root=ws).config_path.write_text(
+        dump_toml(
+            {
+                "grounded": {
+                    "schema_model": "anthropic/claude-opus-4-7",
+                    "values_model": values_model,
+                },
+                "extractors": {CLI_EXTRACTOR: extractor},
+            }
+        ),
+        encoding="utf-8",
+    )
+    return provider
+
+
+#: The name the CLI tests define their fake extractor under.
+CLI_EXTRACTOR = "cli_fake"
+
+
+def _bind_cli_extractor(ws: Path, ds_id: str, capsys: pytest.CaptureFixture[str]) -> None:
+    """Bind *ds_id* to :data:`CLI_EXTRACTOR` through `docset update --extractor`."""
+    assert main(_ws_args(ws) + ["docset", "update", ds_id, "--extractor", CLI_EXTRACTOR]) == 0
+    assert _read_stdout(capsys)["extractor"] == CLI_EXTRACTOR
+
+
+def test_extraction_extract_reports_the_custom_extractor(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With `[extractor]` configured, the single-file and per-file payloads gain
+    an `extractor` block naming the provider and whether the file fell back;
+    `model` is what produced the values. No model call is made for a file the
+    extractor handled."""
+    ws = tmp_path / "ws"
+    _init_ws(ws)
+    capsys.readouterr()
+    _install_cli_extractor(ws, monkeypatch)
+    ds_id = _new_docset(ws, capsys)
+    _bind_cli_extractor(ws, ds_id, capsys)
+    schema_file = tmp_path / "schema.rnc"
+    schema_file.write_text(_RNC_SCHEMA, encoding="utf-8")
+    main(_ws_args(ws) + ["extraction", "set-schema", ds_id, "--schema-file", str(schema_file)])
+    capsys.readouterr()
+    wsx = Workspace(root=ws)
+    store = DocSetStore(wsx)
+    for fid in ("fileextr0001", "fileextr0002"):
+        _seed_file_dir(ws, fid, pages=1)
+        _seed_page_text_with_words(ws, fid)
+        store.add_file(ds_id, fid)
+
+    with patch("litellm.completion", side_effect=AssertionError("no model call")):
+        assert main(_ws_args(ws) + ["extraction", "extract", ds_id, "fileextr0001"]) == 0
+    one = _read_stdout(capsys)
+    assert one["extractor"] == CLI_EXTRACTOR
+    assert one["model"] == "fake-model" and one["field_count"] == 1
+    xml = Workspace(root=ws).blobs.get_blob(one["xml_key"]).decode("utf-8")
+    assert "dg:extractor" not in xml  # the payload names the extractor, the XML does not
+
+    # Several files: the second falls back to dgml's own pipeline.
+    CliFakeExtractor.failing.add("fileextr0002")
+    values = {"VendorName": {"text": "Acme", "locations": []}}
+    with patch(
+        "litellm.completion", return_value=_tool_response("submit_values", {"values": values})
+    ):
+        rc = main(_ws_args(ws) + ["extraction", "extract", ds_id, "fileextr0001", "fileextr0002"])
+    assert rc == 0
+    many = _read_stdout(capsys)
+    assert many["model"] == "gemini/gemini-3.1-pro-preview"  # the run's values model
+    results = {r["file_id"]: r for r in many["results"]}
+    assert results["fileextr0001"]["extractor"] == CLI_EXTRACTOR
+    assert results["fileextr0001"]["model"] == "fake-model"
+    assert results["fileextr0002"]["extractor"] is None  # fell back to dgml's own pipeline
+    assert results["fileextr0002"]["model"] == "gemini/gemini-3.1-pro-preview"
+
+    # --no-extractor-fallback: the failing file is reported failed instead,
+    # with no model, since none ran for it.
+    with patch("litellm.completion", side_effect=AssertionError("no model call")):
+        rc = main(
+            _ws_args(ws)
+            + ["extraction", "extract", ds_id, "fileextr0002", "--no-extractor-fallback"]
+        )
+    assert rc == 1
+    err = _read_stderr(capsys)["error"]
+    assert err["code"] == "EXTRACTOR_FAILED" and "fake extractor failed" in err["message"]
+    with patch("litellm.completion", side_effect=AssertionError("no model call")):
+        rc = main(
+            _ws_args(ws)
+            + [
+                "extraction",
+                "extract",
+                ds_id,
+                "fileextr0001",
+                "fileextr0002",
+                "--no-extractor-fallback",
+            ]
+        )
+    assert rc == 0
+    results = {r["file_id"]: r for r in _read_stdout(capsys)["results"]}
+    assert results["fileextr0001"]["status"] == "ok"
+    assert results["fileextr0002"]["status"] == "failed"
+    assert results["fileextr0002"]["model"] is None
+    assert results["fileextr0002"]["extractor"] is None
+    assert results["fileextr0002"]["error"]["code"] == "EXTRACTOR_FAILED"
+
+
+def test_extraction_extract_refuses_no_extractor_fallback_without_an_extractor(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ws = tmp_path / "ws"
+    _init_ws(ws)
+    capsys.readouterr()
+    _write_grounded_config(ws)
+    ds_id = _new_docset(ws, capsys)
+    with patch("litellm.completion") as mock_completion:
+        rc = main(
+            _ws_args(ws) + ["extraction", "extract", ds_id, "somefile", "--no-extractor-fallback"]
+        )
+    assert rc == 1
+    err = _read_stderr(capsys)["error"]
+    assert err["code"] == "INVALID_ARGUMENT"
+    assert "no custom extractor" in err["message"]
+    mock_completion.assert_not_called()
+
+
+def test_extraction_extract_batch_skips_the_values_model_check_when_it_never_runs(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An extractor that may not fall back never calls the values model, so
+    `--batch` does not refuse a values model with no batch backend: the run
+    reports a `batch` block of zeros with `provider: null`."""
+    ws = tmp_path / "ws"
+    _init_ws(ws)
+    capsys.readouterr()
+    _install_cli_extractor(
+        ws, monkeypatch, values_model="bedrock/anthropic.claude-3-5-sonnet-20240620-v1:0"
+    )
+    ds_id = _new_docset(ws, capsys)
+    _bind_cli_extractor(ws, ds_id, capsys)
+    schema_file = tmp_path / "schema.rnc"
+    schema_file.write_text(_RNC_SCHEMA, encoding="utf-8")
+    main(_ws_args(ws) + ["extraction", "set-schema", ds_id, "--schema-file", str(schema_file)])
+    capsys.readouterr()
+    store = DocSetStore(Workspace(root=ws))
+    for fid in ("fileextr0001", "fileextr0002"):
+        _seed_file_dir(ws, fid, pages=1)
+        _seed_page_text_with_words(ws, fid)
+        store.add_file(ds_id, fid)
+    argv = _ws_args(ws) + ["extraction", "extract", ds_id, "--all", "--batch"]
+
+    with patch("litellm.completion", side_effect=AssertionError("no model call")):
+        assert main(argv) == 1  # the values model may run as the fallback
+    assert _read_stderr(capsys)["error"]["code"] == "BATCH_UNAVAILABLE"
+
+    with patch("litellm.completion", side_effect=AssertionError("no model call")):
+        assert main([*argv, "--no-extractor-fallback"]) == 0
+    payload = _read_stdout(capsys)
+    assert payload["summary"] == {"total": 2, "ok": 2, "failed": 0}
+    assert payload["batch"]["provider"] is None and payload["batch"]["requests"] == 0
+
+
+def test_extraction_extract_reports_a_broken_extractor_config(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A malformed table fails every extraction at load, bound or not. (A class
+    that will not import fails only the docsets bound to it, when extracted.)"""
+    ws = tmp_path / "ws"
+    _init_ws(ws)
+    capsys.readouterr()
+    Workspace(root=ws).config_path.write_text(
+        dump_toml(
+            {
+                "grounded": {"schema_model": "a/b", "values_model": "c/d"},
+                "extractors": {"broken": {"provider": ""}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    ds_id = _new_docset(ws, capsys)
+    rc = main(_ws_args(ws) + ["extraction", "extract", ds_id, "somefile"])
+    assert rc == 1
+    assert _read_stderr(capsys)["error"]["code"] == "EXTRACTOR_CONFIG_INVALID"
+
+
+def test_docset_binds_and_unbinds_a_custom_extractor(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`docset create/update --extractor NAME` binds, `--clear-extractor`
+    unbinds, `show`/`list` carry the field, and a malformed name is refused
+    with nothing written. A name the config does not define is accepted with
+    a warning, and extracting from the docset is then EXTRACTOR_NOT_CONFIGURED."""
+    ws = tmp_path / "ws"
+    _init_ws(ws)
+    capsys.readouterr()
+    _install_cli_extractor(ws, monkeypatch)
+
+    assert main(_ws_args(ws) + ["docset", "create", "--name", "Plain"]) == 0
+    plain = _read_stdout(capsys)
+    assert plain["extractor"] is None
+    assert (
+        main(_ws_args(ws) + ["docset", "create", "--name", "Inv", "--extractor", CLI_EXTRACTOR])
+        == 0
+    )
+    bound = _read_stdout(capsys)
+    assert bound["extractor"] == CLI_EXTRACTOR
+    assert main(_ws_args(ws) + ["docset", "show", bound["id"]]) == 0
+    assert _read_stdout(capsys)["extractor"] == CLI_EXTRACTOR
+    assert main(_ws_args(ws) + ["docset", "list"]) == 0
+    listed = {d["id"]: d["extractor"] for d in _read_stdout(capsys)["docsets"]}
+    assert listed == {plain["id"]: None, bound["id"]: CLI_EXTRACTOR}
+
+    assert main(_ws_args(ws) + ["docset", "create", "--name", "Bad", "--extractor", "a.b"]) == 1
+    err = _read_stderr(capsys)["error"]
+    assert err["code"] == "INVALID_ARGUMENT" and "try 'a-b'" in err["message"]
+    assert main(_ws_args(ws) + ["docset", "list"]) == 0
+    assert len(_read_stdout(capsys)["docsets"]) == 2
+
+    assert main(_ws_args(ws) + ["docset", "update", bound["id"], "--clear-extractor"]) == 0
+    assert _read_stdout(capsys)["extractor"] is None
+    with pytest.raises(SystemExit):  # argparse: the two flags are exclusive
+        main(
+            _ws_args(ws)
+            + ["docset", "update", bound["id"], "--extractor", "x", "--clear-extractor"]
+        )
+    capsys.readouterr()
+
+    # Undefined here: bound with a warning, then refused before the file is read.
+    assert main(_ws_args(ws) + ["docset", "update", plain["id"], "--extractor", "elsewhere"]) == 0
+    assert _read_stdout(capsys)["extractor"] == "elsewhere"
+    schema_file = tmp_path / "schema.rnc"
+    schema_file.write_text(_RNC_SCHEMA, encoding="utf-8")
+    main(
+        _ws_args(ws) + ["extraction", "set-schema", plain["id"], "--schema-file", str(schema_file)]
+    )
+    capsys.readouterr()
+    _seed_file_dir(ws, "fileextr0001", pages=1)
+    DocSetStore(Workspace(root=ws)).add_file(plain["id"], "fileextr0001")
+    with patch("litellm.completion", side_effect=AssertionError("no model call")):
+        rc = main(_ws_args(ws) + ["extraction", "extract", plain["id"], "fileextr0001"])
+    assert rc == 1
+    err = _read_stderr(capsys)["error"]
+    assert err["code"] == "EXTRACTOR_NOT_CONFIGURED" and "[extractors.elsewhere]" in err["message"]
+
+
 def test_docset_add_file_auto_extracts_when_schema_set(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -6260,6 +6521,65 @@ def test_docset_add_file_auto_extracts_when_schema_set(
     xml = _wsx.blobs.get_blob(layout.dgml_xml_key(ds_id, "fileauto0001", "doc")).decode("utf-8")
     assert "<dg:extraction>" in xml
     assert "Acme" in xml
+
+
+def test_docset_add_file_reports_the_custom_extractor(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The auto-extract block says what ran: the extractor's model and
+    provider when its values were written; no model and no extractor when
+    the extractor failed with no fallback; the values model (and no
+    extractor) once a fallback ran, whether or not it succeeded."""
+    ws = tmp_path / "ws"
+    _init_ws(ws)
+    capsys.readouterr()
+    _install_cli_extractor(ws, monkeypatch, fallback=False)
+    ds_id = _new_docset(ws, capsys)
+    _bind_cli_extractor(ws, ds_id, capsys)
+    schema_file = tmp_path / "schema.rnc"
+    schema_file.write_text(_RNC_SCHEMA, encoding="utf-8")
+    main(_ws_args(ws) + ["extraction", "set-schema", ds_id, "--schema-file", str(schema_file)])
+    capsys.readouterr()
+    for fid in ("fileauto0005", "fileauto0006", "fileauto0007", "fileauto0008"):
+        _seed_file_dir(ws, fid, pages=1)
+        _seed_page_text_with_words(ws, fid)
+
+    with patch("litellm.completion", side_effect=AssertionError("no model call expected")):
+        assert main(_ws_args(ws) + ["docset", "add-file", "fileauto0005", "--docset", ds_id]) == 0
+    extraction = _read_stdout(capsys)["extraction"]
+    assert extraction["error"] is None
+    assert extraction["model"] == "fake-model" and extraction["extractor"] == CLI_EXTRACTOR
+
+    # The extractor fails and fallback = false: no model ran at all.
+    failing = {"fileauto0006", "fileauto0007", "fileauto0008"}
+    monkeypatch.setattr(CliFakeExtractor, "failing", failing)
+    with patch("litellm.completion", side_effect=AssertionError("no model call expected")):
+        assert main(_ws_args(ws) + ["docset", "add-file", "fileauto0006", "--docset", ds_id]) == 0
+    extraction = _read_stdout(capsys)["extraction"]
+    assert extraction["error"].startswith("EXTRACTOR_FAILED")
+    assert extraction["model"] is None and extraction["extractor"] is None
+
+    # The fallback ran and failed after its call: the values model ran.
+    _install_cli_extractor(ws, monkeypatch, fallback=True)
+    monkeypatch.setattr(CliFakeExtractor, "failing", {"fileauto0007", "fileauto0008"})
+    bogus = {"Bogus": {"text": "x", "locations": [{"page_number": 1}]}}
+    response = _tool_response("submit_values", {"values": bogus})
+    with patch("litellm.completion", return_value=response):
+        assert main(_ws_args(ws) + ["docset", "add-file", "fileauto0007", "--docset", ds_id]) == 0
+    extraction = _read_stdout(capsys)["extraction"]
+    assert "VALUES_EXTRACTION_FAILED" in extraction["error"]
+    assert extraction["model"] == "gemini/gemini-3.1-pro-preview"
+    assert extraction["extractor"] is None
+
+    # The fallback ran and succeeded.
+    values = {"VendorName": {"text": "Acme", "method": "defaulted"}}
+    response = _tool_response("submit_values", {"values": values})
+    with patch("litellm.completion", return_value=response):
+        assert main(_ws_args(ws) + ["docset", "add-file", "fileauto0008", "--docset", ds_id]) == 0
+    extraction = _read_stdout(capsys)["extraction"]
+    assert extraction["error"] is None
+    assert extraction["model"] == "gemini/gemini-3.1-pro-preview"
+    assert extraction["extractor"] is None
 
 
 def test_docset_add_file_without_schema_has_no_extraction_block(
@@ -7861,16 +8181,19 @@ def test_missing_chain_extra_reports_missing_extra(
     assert err["message"] == "The 'chain' extra is not installed. Run: pip install dgml[chain]"
 
 
-def test_generate_max_tokens_default_matches_the_library() -> None:
-    """The flag default and ConvertOptions.max_tokens are two copies of one
-    number. They have to move together: a CLI run that silently used a lower
-    ceiling than a library run would truncate replies the library completes,
-    and the failure shows up as an under-labeled chunk, not as an error."""
+def test_generate_pipeline_knobs_have_no_cli_default() -> None:
+    """The flags carry no copy of the pipeline's numbers: unset, they reach
+    generate_docset as None and ConvertOptions' own defaults apply (pinned in
+    the library suite). A second copy here would let a CLI run silently use a
+    lower max_tokens ceiling than a library run, and the failure would show
+    up as an under-labeled chunk, not as an error."""
     from dgml.cli import _build_parser
-    from dgml_core.generation.pipeline import ConvertOptions
 
     args = _build_parser().parse_args(["docset", "generate", "somedocset"])
-    assert args.max_tokens == ConvertOptions.max_tokens
+    assert args.window_size is None
+    assert args.temperature is None
+    assert args.max_tokens is None
+    assert args.max_parallel_calls is None
 
 
 def test_generate_max_tokens_default_clears_the_largest_observed_reply() -> None:

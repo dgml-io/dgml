@@ -27,6 +27,17 @@ a workspace calls; `Workspace.resolve(...)` only answers "which workspace" and
 is for the handful of operations that run before one exists. Creating one is
 `create_workspace(...)`, not a `Workspace` constructor.
 
+Generating a DocSet is `generate_docset(ws, docset_id, ...)` (module
+[src/dgml_core/docset_generate.py](src/dgml_core/docset_generate.py)) — the
+whole `dgml docset generate` orchestration (transcription, labeling, grounding,
+semantic links, coverage, schema artifacts), returning a `GenerateReport`
+whose `to_json()` is exactly the CLI's payload. Batch mode is
+`batch=BatchOptions(...)`, and `job=JobRequest()` puts the run under a batch
+job it opens (after its pre-flights) and closes itself, so an interrupted run
+is continued with `JobRequest(job_id=...)` rather than paid for again; the CLI
+calls it the same way. `convert_batch` underneath it is the raw pipeline for
+callers that bring their own files and options.
+
 ## Logging
 
 Library code logs through `logger = logging.getLogger(__name__)`, so every
@@ -119,6 +130,82 @@ created. A workspace names exactly one OCR provider, so there is no fan-out cost
 To write a new provider: see the "Writing your own provider" section in the
 [src/dgml_core/ocr.py](src/dgml_core/ocr.py) module docstring, and
 [docs/ocr-providers.md](../../docs/ocr-providers.md).
+
+## Custom extractors
+
+`dgml extraction extract` dispatches to an optional `ValueExtractor` ABC defined in
+[src/dgml_core/extractor.py](src/dgml_core/extractor.py). Each extractor is an
+`[extractors.<name>]` table whose `provider` is a dotted path, resolved exactly
+as an OCR provider's is (same importer, same `parse_config` / `config_fields`
+contract, no registry), and a docset names the one it uses (`DocSet.extractor`,
+a name only, never code or options: anyone who can write a docset must not be
+able to choose what runs). It replaces the three LLM phases of
+`_FileExtraction` in `grounded.py`; dgml validates its tree
+(`validate_extractor_output`) and runs the shared tail (`verify_boxes`,
+`drop_unboxed_values`, the XML write, telemetry) on it. There is no bundled
+extractor: the built-in pipeline is not one, it is what runs for a docset bound
+to none and what a run falls back to (`fallback = true`).
+
+`load_grounded_config` loads every table (`load_extractor_configs`: name rule
+and dgml's own keys, used or not) into `GroundedConfig.extractors`, with the
+raw `[models]` section (`GroundedConfig.models`). It does **not** import the
+class: `make_extractor` (via `_construct_extractor`) imports it, runs
+`parse_config`, and `GroundedConfig.credentials_for` reads the `[models]` key
+pairs of the providers the class lists in `api_key_providers` (pairs no class
+lists are not read), all when a docset bound to it is extracted. So a broken
+extractor module fails only its own docsets; any exception at import becomes
+`ExtractorConfigInvalid`, and `take_output` never falls back from that or from
+`ModelsConfigInvalid`. That config is workspace-wide: `for_docset(ws,
+docset_id)` narrows it, setting `GroundedConfig.extractor` to the docset's
+definition (or raising `ExtractorNotConfigured`), and every per-file run
+(`_FileExtraction`) narrows itself, so the code downstream reads one
+`config.extractor` as before. `make_extractor` resolves the key pairs into
+`config.api_keys` after `parse_config` and before `__init__`, so `parse_config`
+never sees a key. Under `--batch` each extractor's `extract_many` is one call
+over its docsets' pairs before the first wave, and its validated outputs are
+recorded under the job (`inputs/extractor/…`, with the name) for replay. A
+resume reads the docset's binding again, as it reads the config again, and a
+record under another extractor's name is not replayed. The DGML does
+not name the extractor (no `dg:` attribute the spec lacks); payloads, stats and
+usage rows hold the name, and the stats block the provider too.
+
+An output sets one of `values` and `xml` (a DGML document with a
+`dg:extraction` element), chosen per output. `output_values` is the one place
+an output becomes its tree: an `xml` output is parsed by `parse_supplied_xml`
+(no entity expansion; a DOCTYPE or `str` with an encoding declaration is
+refused; comments and processing instructions are dropped) and converted by
+`root_to_values`, the conversion behind `dgml_xml_to_values`. So a change to
+that conversion changes what an extractor's XML means. `output_values` is
+stricter than a file read where leniency would lose a value silently: it
+refuses a document with no `dg:extraction`, and passes `problems=` so a
+malformed `dg:origin` box or a child element in a value or evidence chunk is
+refused too. Anything else the conversion does not recognise is still ignored
+silently, and the docs say so: add a refusal only for a likely mistake. `take_output` converts once, holds the tree on the run
+(`extractor_values`), and the job record is written from it: a record holds
+`values` only.
+
+dgml writes its own XML from that tree, and the tree's `inputs` and `evidence`
+lists hold neither the order of an XML output's `dg:inputs` nor any `xml:id`.
+A `dg:calculation` counts on both (`$in[n]`, `$<xml:id>`), so for a leaf with
+one `output_values` also records the `dg:inputs` as written, under
+`SUPPLIED_INPUTS_KEY` (`dg_refs.py`). The writer keeps that order and those ids
+while every input is still there (`_kept_supplied_inputs`, `_collect_ref_ids`)
+and otherwise writes its own, as for a tree with no such key. dgml does not
+parse the expression, so it never writes one whose inputs changed under it:
+`dg:calculation` is left out when the list is not kept, when an input lost its
+supplied id, and, for a leaf with no list (the values form), when an `inputs`
+entry or `evidence` item is not written (`_calculation_reads_what_is_written`;
+an input removed from the tree earlier takes `calculation` with it,
+`_forget_calculation`). Evidence is held
+per leaf, so a chunk two such leaves name arrives as an item on each: the
+writer emits it once, under the supplied id, and both reference it
+(`_RefIds.shared`). An expression reads an input's typed value, not its text,
+so an evidence item also carries its chunk's `dg:value` and `xsi:type` as
+`value` and `type`, written back as given. The key is
+dgml's, not part of the values shape: validation checks only its form, the job
+record carries it so a replay writes the same file, `finish` removes it from
+the values returned, and a file read (`dgml_xml_to_values`) never sets it. See
+[docs/custom-extractors.md](../../docs/custom-extractors.md).
 
 ## PDF engines
 

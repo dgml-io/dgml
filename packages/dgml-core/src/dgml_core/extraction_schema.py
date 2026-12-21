@@ -514,7 +514,17 @@ def _properties_to_tags(properties: Any) -> list[Tag]:
 # Property names an object schema may use and still be a *leaf* (one extracted
 # value) rather than a container of fields. Matches EXTRACTED_VALUE's shape.
 _LEAF_SHAPE_KEYS = frozenset(
-    {"text", "value", "locations", "inputs", "evidence", "method", "derived_from", "computed"}
+    {
+        "text",
+        "value",
+        "locations",
+        "inputs",
+        "evidence",
+        "method",
+        "calculation",
+        "derived_from",
+        "computed",
+    }
 )
 
 # Annotation keys a $ref node may carry as siblings; they are merged over the
@@ -586,7 +596,7 @@ def _resolve_schema_dialect(schema: dict[str, Any]) -> dict[str, Any]:
       with sibling annotation keys merged over the target;
     * the **merged leaf shape** recognized structurally — an object whose
       properties are a subset of ``{text, value, locations, inputs, evidence,
-      method}`` (or the 0.7 ``derived_from``/``computed``) with ``text`` present
+      method, calculation}`` (or the 0.7 ``derived_from``/``computed``) with ``text`` present
       becomes an ``extracted_value`` leaf, its ``value`` subschema mapped
       to ``datatype``/``value_enum`` (``enum`` list, ``format: date``,
       ``type: integer/boolean/number``, or a plain-decimal ``pattern``);

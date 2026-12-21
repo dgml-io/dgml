@@ -164,6 +164,7 @@ def build_rnc(
     w("# dg:itemprop / dg:href = semantic link (predicate + '#id' target(s))")
     w("# dg:inputs  = elements the dg:value used ('#id' / 'fileid#id', '; '-joined)")
     w("# dg:method  = how a value the page doesn't print was produced")
+    w("# dg:calculation = the XPath 3.1 expression a calculated dg:value was computed with")
     w("common.atts =")
     w("  attribute dg:structure { text }?,")
     w("  attribute dg:origin { text }?,")
@@ -172,6 +173,7 @@ def build_rnc(
     w("  attribute dg:href { text }?,")
     w("  attribute dg:inputs { text }?,")
     w(f"  {_METHOD_ATT},")
+    w("  attribute dg:calculation { text }?,")
     w("  attribute dg:value { text }?,")
     w("  attribute xsi:type { text }?")
     w("")
@@ -243,7 +245,8 @@ def build_rnc(
                 "  attribute dg:itemprop { text }?,\n"
                 "  attribute dg:href { text }?,\n"
                 "  attribute dg:inputs { text }?,\n"
-                f"  {_METHOD_ATT},\n" + typed
+                f"  {_METHOD_ATT},\n"
+                "  attribute dg:calculation { text }?,\n" + typed
             )
         else:
             atts = "  common.atts,"

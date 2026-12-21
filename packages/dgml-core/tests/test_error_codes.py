@@ -51,8 +51,8 @@ CLI_ONLY_CODES = frozenset(
         "INTERNAL_ERROR",
         # Domain preconditions currently checked in `cli.py` because the
         # operations that check them live there. These become real classes when
-        # `docset generate` / `extraction` move into `dgml_core`.
-        "EMPTY_DOCSET",
+        # `extraction` moves into `dgml_core` (as EMPTY_DOCSET became
+        # `EmptyDocSet` when `docset generate` did).
         "NO_FILES",
     }
 )
@@ -70,7 +70,7 @@ def _documented_codes() -> set[str]:
 #: reach the CLI as an error envelope, so their code is documented like any
 #: other. (`BatchPending` is the other such signal, but a pause is reported as
 #: a success payload, never an error code.)
-_CONTROL_FLOW_ERRORS = (errors_module.BatchJobNondeterministic,)
+_CONTROL_FLOW_ERRORS = (errors_module.BatchJobNondeterministic, errors_module.TimeLimitExceeded)
 
 
 def _class_codes() -> dict[str, str]:

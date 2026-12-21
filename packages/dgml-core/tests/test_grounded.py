@@ -371,6 +371,8 @@ def test_load_config_defaults(workspace: Workspace) -> None:
     # Unset, the values reasoning effort is the module's measured default.
     assert config.values_reasoning_effort == "medium"
     assert config.locations_reasoning_effort == "high"
+    assert config.call_timeout_seconds == 1800
+    assert config.keep_unboxed_values is False
 
 
 def test_load_config_override_drops_tier_credentials(workspace: Workspace) -> None:
@@ -883,6 +885,57 @@ def test_load_config_reads_locations_reasoning_effort(
     assert load_grounded_config(workspace).locations_reasoning_effort == expected
 
 
+def test_load_config_reads_call_timeout_seconds(workspace: Workspace) -> None:
+    _write_grounded_config(
+        workspace,
+        {
+            "schema_model": DEFAULT_SCHEMA_MODEL,
+            "values_model": DEFAULT_VALUES_MODEL,
+            "call_timeout_seconds": 600,
+        },
+    )
+    assert load_grounded_config(workspace).call_timeout_seconds == 600.0
+
+
+@pytest.mark.parametrize("raw", [0, -1, 0.0, True, "600"])
+def test_load_config_rejects_a_bad_call_timeout_seconds(workspace: Workspace, raw: Any) -> None:
+    _write_grounded_config(
+        workspace,
+        {
+            "schema_model": DEFAULT_SCHEMA_MODEL,
+            "values_model": DEFAULT_VALUES_MODEL,
+            "call_timeout_seconds": raw,
+        },
+    )
+    with pytest.raises(GroundedConfigInvalid, match="call_timeout_seconds"):
+        load_grounded_config(workspace)
+
+
+def test_load_config_reads_keep_unboxed_values(workspace: Workspace) -> None:
+    _write_grounded_config(
+        workspace,
+        {
+            "schema_model": DEFAULT_SCHEMA_MODEL,
+            "values_model": DEFAULT_VALUES_MODEL,
+            "keep_unboxed_values": True,
+        },
+    )
+    assert load_grounded_config(workspace).keep_unboxed_values is True
+
+
+def test_load_config_rejects_a_non_bool_keep_unboxed_values(workspace: Workspace) -> None:
+    _write_grounded_config(
+        workspace,
+        {
+            "schema_model": DEFAULT_SCHEMA_MODEL,
+            "values_model": DEFAULT_VALUES_MODEL,
+            "keep_unboxed_values": "yes",
+        },
+    )
+    with pytest.raises(GroundedConfigInvalid, match="keep_unboxed_values"):
+        load_grounded_config(workspace)
+
+
 def test_load_config_rejects_unknown_locations_reasoning_effort(workspace: Workspace) -> None:
     _write_grounded_config(
         workspace,
@@ -924,6 +977,108 @@ def test_locations_effort_default_sends_no_reasoning_effort(workspace: Workspace
     phase1, phase3 = _extract_with_grounding_call(workspace, config)
     assert phase1.kwargs["reasoning_effort"] == "medium"
     assert "reasoning_effort" not in phase3.kwargs
+
+
+def test_call_timeout_defaults_on_both_extraction_calls(workspace: Workspace) -> None:
+    """Unset, ``call_timeout_seconds`` leaves value extraction and location
+    grounding on the module default."""
+    config = GroundedConfig(schema_model=DEFAULT_SCHEMA_MODEL, values_model=DEFAULT_VALUES_MODEL)
+    phase1, phase3 = _extract_with_grounding_call(workspace, config)
+    assert (phase1.kwargs["timeout"], phase3.kwargs["timeout"]) == (1800, 1800)
+
+
+def test_configured_call_timeout_reaches_both_extraction_calls(workspace: Workspace) -> None:
+    """``call_timeout_seconds`` is the timeout of value extraction (phase 1)
+    and of location grounding (phase 3)."""
+    config = GroundedConfig(
+        schema_model=DEFAULT_SCHEMA_MODEL,
+        values_model=DEFAULT_VALUES_MODEL,
+        call_timeout_seconds=600.0,
+    )
+    phase1, phase3 = _extract_with_grounding_call(workspace, config)
+    assert (phase1.kwargs["timeout"], phase3.kwargs["timeout"]) == (600.0, 600.0)
+
+
+def _seed_grounding_extraction(workspace: Workspace) -> tuple[str, str]:
+    """The setup of :func:`_extract_with_grounding_call`: a file whose value
+    phase 2 cannot match, so phase 1 and phase 3 both call the model."""
+    fid = "f1aaaaaaaaaa"
+    _seed_file(workspace, fid)
+    _seed_page_text(workspace, fid, page=1)
+    _seed_page_image(workspace, fid, 1)
+    ds_id, _ = _seed_docset_with_schema(workspace, fid)
+    return ds_id, fid
+
+
+def _grounding_replies() -> list[Any]:
+    phase1_values = {"title": {"text": "Goodnight", "locations": [{"page_number": 1}]}}
+    phase3_args = {"locations": [{"id": "a", "bounding_boxes": [[100, 56, 200, 76]]}]}
+    return [
+        _tool_call_response("submit_values", {"values": phase1_values}, call_id="p1"),
+        _tool_call_response("submit_locations", phase3_args, call_id="p3"),
+    ]
+
+
+def test_a_time_limit_spans_both_extraction_calls(
+    workspace: Workspace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Under ``time_limit``, phase 3 gets what phase 1 left, not a fresh
+    ``call_timeout_seconds`` — and phase 3 runs on the page pool's worker
+    threads, so the cap there shows the limit reached them."""
+    from dgml_core import time_limit, time_limits
+
+    now = [0.0]
+    monkeypatch.setattr(time_limits, "_now", lambda: now[0])
+    replies = _grounding_replies()
+
+    def completion(**_kwargs: Any) -> Any:
+        now[0] += 300.0  # each call takes five minutes
+        return replies.pop(0)
+
+    ds_id, fid = _seed_grounding_extraction(workspace)
+    config = GroundedConfig(
+        schema_model=DEFAULT_SCHEMA_MODEL,
+        values_model=DEFAULT_VALUES_MODEL,
+        call_timeout_seconds=600.0,
+    )
+    with patch("litellm.completion", side_effect=completion) as m, time_limit(780):
+        extract_values(workspace, ds_id, fid, config=config)
+    assert [c.kwargs["timeout"] for c in m.call_args_list] == [600.0, 480.0]
+    from dgml_core.extraction import get_extracted_values
+
+    assert get_extracted_values(workspace, ds_id, fid)["title"]["text"] == "Goodnight"
+
+
+def test_a_time_limit_that_runs_out_stops_the_extraction(
+    workspace: Workspace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Phase 1 uses up the limit: phase 3 is never sent, and the extraction
+    raises TimeLimitExceeded rather than soft-failing the page and writing a
+    partial result as if the run had finished."""
+    from dgml_core import TimeLimitExceeded, time_limit, time_limits
+
+    now = [0.0]
+    monkeypatch.setattr(time_limits, "_now", lambda: now[0])
+    replies = _grounding_replies()
+
+    def completion(**_kwargs: Any) -> Any:
+        now[0] += 800.0
+        return replies.pop(0)
+
+    ds_id, fid = _seed_grounding_extraction(workspace)
+    config = GroundedConfig(schema_model=DEFAULT_SCHEMA_MODEL, values_model=DEFAULT_VALUES_MODEL)
+    with (
+        patch("litellm.completion", side_effect=completion) as m,
+        time_limit(780),
+        pytest.raises(TimeLimitExceeded),
+    ):
+        extract_values(workspace, ds_id, fid, config=config)
+    assert m.call_count == 1
+    from dgml_core.errors import DgmlNotFound
+    from dgml_core.extraction import get_extracted_values
+
+    with pytest.raises(DgmlNotFound):  # nothing written for the pair
+        get_extracted_values(workspace, ds_id, fid)
 
 
 @pytest.mark.parametrize("locations_effort", ["low", None])
@@ -1841,6 +1996,8 @@ def test_extract_values_writes_stats_file(workspace: Workspace) -> None:
         "located_pageless": 0,
         "dropped_unboxed_values": 0,
         "dropped_unboxed": [],
+        "kept_unboxed_values": 0,
+        "kept_unboxed": [],
         "rejected_boxes": 0,
         "snapped_boxes": 0,
         "unnormalized_enum_values": 0,
@@ -2986,6 +3143,8 @@ def test_extract_values_calculated_field_end_to_end(workspace: Workspace) -> Non
         "located_pageless": 0,
         "dropped_unboxed_values": 0,
         "dropped_unboxed": [],
+        "kept_unboxed_values": 0,
+        "kept_unboxed": [],
         "rejected_boxes": 0,
         "snapped_boxes": 0,
         "unnormalized_enum_values": 0,
@@ -2995,6 +3154,41 @@ def test_extract_values_calculated_field_end_to_end(workspace: Workspace) -> Non
         "invariants_violated": 0,
         "invariant_violations": [],
     }
+
+
+def test_extract_values_never_writes_a_calculation_the_model_added(workspace: Workspace) -> None:
+    """The values tool schema has no ``calculation`` key. One the model
+    returns anyway is removed: only a custom extractor supplies
+    ``dg:calculation``."""
+    fid = "f1aaaaaaaaaa"
+    _seed_file(workspace, fid)
+    _seed_page_text(workspace, fid, page=1)  # "Hello", "world"
+    store = DocSetStore(workspace)
+    ds = store.create(name="Test")
+    store.set_schema(ds.id, _COMPUTED_RNC)
+    store.add_file(ds.id, fid)
+
+    phase1_values = {
+        "title": {"text": "Hello world", "locations": [{"page_number": 1}]},
+        "word_count": {
+            "text": "2",
+            "value": "2",
+            "inputs": ["title"],
+            "method": "calculated",
+            "calculation": "count(tokenize($in[1]))",
+        },
+    }
+    config = GroundedConfig(schema_model=DEFAULT_SCHEMA_MODEL, values_model=DEFAULT_VALUES_MODEL)
+    with patch(
+        "litellm.completion",
+        return_value=_tool_call_response("submit_values", {"values": phase1_values}),
+    ):
+        result = extract_values(workspace, ds.id, fid, config=config)
+
+    assert "calculation" not in result.values["word_count"]
+    xml = workspace.blobs.get_blob(result.xml_key).decode("utf-8")
+    assert 'dg:inputs="#title" dg:method="calculated"' in xml
+    assert "dg:calculation" not in xml
 
 
 def test_extract_values_counts_dropped_inputs_in_stats(workspace: Workspace) -> None:
@@ -3071,6 +3265,46 @@ def test_extract_values_grounds_evidence_into_chunks(workspace: Workspace) -> No
     assert stats["matching"]["matched_phase2"] == 1
 
 
+def test_extract_values_never_writes_an_evidence_type_or_value_the_model_added(
+    workspace: Workspace,
+) -> None:
+    """The values tool schema gives an evidence item ``text`` and
+    ``page_number`` only. A ``type`` or ``value`` the model returns anyway is
+    removed: only a custom extractor supplies a chunk's ``xsi:type`` and
+    ``dg:value``, and dgml would write them unchecked."""
+    fid = "f1aaaaaaaaaa"
+    _seed_file(workspace, fid)
+    _seed_page_text(workspace, fid, page=1)  # "Hello", "world"
+    store = DocSetStore(workspace)
+    ds = store.create(name="Test")
+    store.set_schema(ds.id, _COMPUTED_RNC)
+    store.add_file(ds.id, fid)
+
+    phase1_values = {
+        "word_count": {
+            "text": "2",
+            "value": "2",
+            "method": "calculated",
+            "evidence": [
+                {"text": "Hello world", "page_number": 1, "type": "duration", "value": "P24M"}
+            ],
+        },
+    }
+    config = GroundedConfig(schema_model=DEFAULT_SCHEMA_MODEL, values_model=DEFAULT_VALUES_MODEL)
+    with patch(
+        "litellm.completion",
+        return_value=_tool_call_response("submit_values", {"values": phase1_values}),
+    ):
+        result = extract_values(workspace, ds.id, fid, config=config)
+
+    (item,) = result.values["word_count"]["evidence"]
+    assert set(item) == {"text", "locations"}
+    xml = workspace.blobs.get_blob(result.xml_key).decode("utf-8")
+    chunk = next(line for line in xml.splitlines() if "<dg:chunk xml:id=" in line)
+    assert ">Hello world</dg:chunk>" in chunk
+    assert "xsi:type" not in chunk and "dg:value" not in chunk
+
+
 def test_normalize_leaf_provenance_keeps_only_groundable_evidence() -> None:
     from dgml_core.grounded import _normalize_leaf_provenance
 
@@ -3098,6 +3332,29 @@ def test_normalize_leaf_provenance_keeps_only_groundable_evidence() -> None:
         "method": "inferred",
     }
     assert values["Grace"] == {"text": "0", "method": "defaulted"}
+
+
+def test_normalize_leaf_provenance_keeps_an_evidence_items_type_and_value() -> None:
+    """They become the chunk's ``xsi:type`` and ``dg:value``, which a
+    ``dg:calculation`` reads in place of its text. Only strings are kept."""
+    from dgml_core.grounded import _normalize_leaf_provenance
+
+    page = [{"page_number": 1}]
+    values: dict[str, Any] = {
+        "Total": {
+            "text": "128.92",
+            "method": "calculated",
+            "evidence": [
+                {"text": "$118.92", "locations": page, "value": "118.92", "type": "decimal"},
+                {"text": "10.00", "locations": page, "value": 10, "type": None, "note": "x"},
+            ],
+        }
+    }
+    _normalize_leaf_provenance(values)
+    assert values["Total"]["evidence"] == [
+        {"text": "$118.92", "locations": page, "value": "118.92", "type": "decimal"},
+        {"text": "10.00", "locations": page},
+    ]
 
 
 def test_normalize_leaf_provenance_flat_page_survives_empty_locations() -> None:
@@ -4119,6 +4376,42 @@ def test_extract_values_phase3_skips_a_page_the_file_does_not_have(
         "have (it has 1); they stay unmatched",
         f"file {fid}: phase 3 (locations) starting: 1 items on 1 pages",
     ]
+
+
+def test_extract_values_keeps_a_value_with_no_box_when_configured(workspace: Workspace) -> None:
+    """The same unboxable leaf, with ``keep_unboxed_values``: it is written
+    without dg:origin, not dropped, and the stats list it as kept.
+
+    Intended: "Farewell" cites page 2 of a one-page file, which phase 3
+    skipped, and is written all the same. A kept value is no evidence it was
+    found on the page (the docs of ``keep_unboxed_values`` say so)."""
+    fid = "f1aaaaaaaaaa"
+    ds_id, phase1_values = _seed_two_leaves_one_missing_page(workspace, fid, page_count=1)
+    phase3_args = {"locations": [{"id": "a", "bounding_boxes": [[10.0, 20.0, 30.0, 40.0]]}]}
+    config = GroundedConfig(
+        schema_model=DEFAULT_SCHEMA_MODEL,
+        values_model=DEFAULT_VALUES_MODEL,
+        keep_unboxed_values=True,
+    )
+    with patch(
+        "litellm.completion",
+        side_effect=[
+            _tool_call_response("submit_values", {"values": phase1_values}, call_id="p1"),
+            _tool_call_response("submit_locations", phase3_args, call_id="p3"),
+        ],
+    ):
+        result = extract_values(workspace, ds_id, fid, config=config, write_stats=True)
+
+    assert result.values["subtitle"] == {"text": "Farewell", "locations": [{"page_number": 2}]}
+    xml = workspace.blobs.get_blob(result.xml_key).decode("utf-8")
+    assert "<docset:subtitle>Farewell</docset:subtitle>" in xml
+    stats = workspace.docs.get_doc("extraction_stats", f"{ds_id}/{fid}")
+    assert stats is not None and stats["outcome"] == "ok"
+    assert stats["matching"]["unmatched"] == 1
+    assert stats["matching"]["dropped_unboxed_values"] == 0
+    assert stats["matching"]["dropped_unboxed"] == []
+    assert stats["matching"]["kept_unboxed_values"] == 1
+    assert stats["matching"]["kept_unboxed"] == ["subtitle=Farewell"]
 
 
 def test_extract_values_phase3_makes_no_call_when_every_page_is_missing(

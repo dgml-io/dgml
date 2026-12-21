@@ -71,10 +71,18 @@ from typing import Any, TypeVar, cast
 
 import litellm
 
-from .errors import EmptyModelResponse, ModelNotSupported, now_iso, short_error_message
+from .errors import (
+    EmptyModelResponse,
+    ModelNotSupported,
+    TimeLimitExceeded,
+    now_iso,
+    short_error_message,
+)
+from .generation.config import ThinkingMode
 from .prompts import PromptKey
 from .prompts import get as prompt
 from .storage import Workspace
+from .time_limits import active_limit_s, check_time_limit, time_remaining
 from .usage import (
     PricingTier,
     UsageEvent,
@@ -181,7 +189,7 @@ ANTHROPIC_THINKING_ALWAYS_ON_PATTERNS = [r"claude-opus-5-5"]
 # `{"type": "enabled", "budget_tokens": N}` is deliberately not offered here:
 # claude-sonnet-5 rejects `budget_tokens`. A caller that needs it can pass the
 # whole dict through `LLMConfig.extra`.
-ANTHROPIC_THINKING_MODES = ("disabled", "adaptive", "between_tools")
+ANTHROPIC_THINKING_MODES = tuple(ThinkingMode)
 
 # OpenAI families that accept ONLY the default temperature (1). Prefix-matched
 # so future point releases are covered automatically; see
@@ -428,12 +436,12 @@ class LLMConfig:
     max_completion_tokens: int | None = None
     timeout: float | None = None
     reasoning_effort: str | None = None
-    # Anthropic extended thinking; one of :data:`ANTHROPIC_THINKING_MODES`.
-    # ``None`` means "don't send the field" and therefore leaves the model's own
-    # default in force — which for Claude 4.6+/5 is adaptive thinking, not off.
-    # Ignored for non-Anthropic models, and skipped when ``reasoning_effort``
-    # already expresses the same intent (see :func:`_build_completion_kwargs`).
-    thinking: str | None = None
+    # Anthropic extended thinking. ``None`` means "don't send the field" and
+    # therefore leaves the model's own default in force — which for Claude
+    # 4.6+/5 is adaptive thinking, not off. Ignored for non-Anthropic models,
+    # and skipped when ``reasoning_effort`` already expresses the same intent
+    # (see :func:`_build_completion_kwargs`).
+    thinking: ThinkingMode | None = None
     extra: dict[str, Any] = field(default_factory=dict)
 
     # ---- Usage telemetry -------------------------------------------------
@@ -465,11 +473,14 @@ class LLMConfig:
         # Fail here rather than let the provider 400 on an unknown mode: the
         # value usually arrives from config, and the config file is where the
         # typo is.
-        if self.thinking is not None and self.thinking not in ANTHROPIC_THINKING_MODES:
-            raise ValueError(
-                f"thinking must be one of {list(ANTHROPIC_THINKING_MODES)} or None "
-                f"(got {self.thinking!r})"
-            )
+        if self.thinking is not None:
+            try:
+                self.thinking = ThinkingMode(self.thinking)
+            except ValueError:
+                raise ValueError(
+                    f"thinking must be one of {[m.value for m in ThinkingMode]} or None "
+                    f"(got {self.thinking!r})"
+                ) from None
 
 
 @dataclass
@@ -1239,15 +1250,23 @@ def _completion_with_retry(kwargs: dict[str, Any], *, max_retries: int = 3) -> A
 def _completion_attempts(kwargs: dict[str, Any], *, max_retries: int = 3) -> Any:
     """The retry loop behind :func:`_completion_with_retry`, without the
     recorder seam (a batch job's own synchronous fallback calls this directly,
-    having already accounted for the request)."""
+    having already accounted for the request).
+
+    Under a :func:`~dgml_core.time_limits.time_limit`, each attempt is sent only
+    with time left and its ``timeout`` capped at that time, and a failure is
+    retried only when the time left covers the backoff; otherwise
+    :class:`~dgml_core.errors.TimeLimitExceeded` is raised (chained to the
+    failure, if any). The cap is applied to a copy, so the caller's *kwargs* —
+    and so a batch job's request key — are unchanged."""
     import litellm
 
     delay = 2.0
     last_exc: Exception | None = None
     for attempt in range(max_retries):
+        left = check_time_limit()
         try:
             with _quiet_stdout():
-                response = litellm.completion(**kwargs)
+                response = litellm.completion(**_within_time_limit(kwargs, left))
         except Exception as exc:
             _set_attempts(exc, attempt + 1)
             msg = str(exc).lower()
@@ -1272,7 +1291,13 @@ def _completion_attempts(kwargs: dict[str, Any], *, max_retries: int = 3) -> Any
                     "too many requests",
                 )
             )
-            if not transient or attempt == max_retries - 1:
+            if not transient:
+                raise
+            # A transient failure once the time limit has run out is the limit's
+            # doing (its capped timeout fired, or no time is left to retry):
+            # TimeLimitExceeded, so the run stops rather than soft-failing.
+            _raise_if_no_time_to_retry(exc, 0.0 if attempt == max_retries - 1 else delay)
+            if attempt == max_retries - 1:
                 raise
             last_exc = exc
             # A retry that then succeeds leaves no trace in the result, so say
@@ -1306,6 +1331,7 @@ def _completion_attempts(kwargs: dict[str, Any], *, max_retries: int = 3) -> Any
                 f"model returned no choices after {max_retries} attempts "
                 f"(model={kwargs.get('model')!r})"
             )
+        _raise_if_no_time_to_retry(None, delay)
         # Logged like a raised error's retry: one that then succeeds leaves no
         # trace in the result, yet costs a paid call and the backoff.
         logger.info(
@@ -1318,6 +1344,31 @@ def _completion_attempts(kwargs: dict[str, Any], *, max_retries: int = 3) -> Any
         time.sleep(delay)
         delay *= 2
     raise last_exc  # type: ignore[misc]
+
+
+def _within_time_limit(kwargs: dict[str, Any], left: float | None) -> dict[str, Any]:
+    """*kwargs* for one attempt with *left* seconds of the time limit remaining
+    (``None``: no limit, *kwargs* unchanged). The ``timeout`` is capped at
+    *left*, and ``max_retries=0`` keeps the provider SDK from retrying inside
+    the attempt — OpenAI's client otherwise retries a timed-out request twice,
+    each with the full ``timeout``, unseen by this loop and its time check."""
+    if left is None:
+        return kwargs
+    timeout = kwargs.get("timeout")
+    capped = left if timeout is None else min(float(timeout), left)
+    return {**kwargs, "timeout": capped, "max_retries": 0}
+
+
+def _raise_if_no_time_to_retry(exc: BaseException | None, delay: float) -> None:
+    """Raise :class:`~dgml_core.errors.TimeLimitExceeded`, chained to *exc*,
+    when a time limit is active and what is left of it does not cover a retry
+    after *delay* seconds of backoff — the limit cut the attempt short, or the
+    retry would start too late to do anything but time out."""
+    left = time_remaining()
+    if left is not None and left <= delay:
+        limit_s = active_limit_s()
+        assert limit_s is not None  # a limit is active: time_remaining() said so
+        raise TimeLimitExceeded(limit_s) from exc
 
 
 def _usage_enabled(config: LLMConfig) -> bool:
@@ -1353,7 +1404,7 @@ def _record_call(config: LLMConfig) -> Iterator[dict[str, Any]]:
     outcome = UsageOutcome.OK
     try:
         yield totals
-    except Exception as exc:
+    except (Exception, TimeLimitExceeded) as exc:
         error_msg = f"{type(exc).__name__}: {exc}"
         outcome = UsageOutcome.ERROR
         raise

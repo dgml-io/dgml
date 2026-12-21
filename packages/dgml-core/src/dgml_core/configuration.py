@@ -40,7 +40,8 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field, fields
-from typing import Any
+from enum import StrEnum
+from typing import TYPE_CHECKING, Any
 
 from .conversion import FormatFamily
 from .models_config import (
@@ -54,11 +55,15 @@ from .redaction import redacted
 from .storage_service import StorageConfig
 from .workspace_id import ID_SHAPE, is_workspace_id
 
+if TYPE_CHECKING:
+    from .generation.config import ThinkingMode
+
 __all__ = [
     "Classification",
     "Clustering",
     "Configuration",
     "Conversion",
+    "Extractor",
     "Generation",
     "Grounded",
     "Identity",
@@ -179,7 +184,7 @@ def _table(obj: Any, *, exclude: frozenset[str] = frozenset()) -> dict[str, Any]
         if isinstance(value, Model):
             out.update(value.table(f.name, _credential_prefix(f.name)))
         else:
-            out[f.name] = value
+            out[f.name] = str(value) if isinstance(value, StrEnum) else value
     return out
 
 
@@ -216,6 +221,8 @@ class Grounded:
     max_tool_iters: int | None = None
     values_reasoning_effort: str | None = None
     locations_reasoning_effort: str | None = None
+    call_timeout_seconds: float | None = None
+    keep_unboxed_values: bool | None = None
 
     def table(self) -> dict[str, Any]:
         return _table(self)
@@ -242,6 +249,26 @@ class Ocr:
     ``dgml_core.ocr.load_ocr_config``."""
 
     provider: str
+    max_concurrency: int | None = None
+    options: Mapping[str, Any] = field(default_factory=dict)
+
+    def table(self) -> dict[str, Any]:
+        return {**_table(self, exclude=frozenset({"options"})), **dict(self.options)}
+
+
+@dataclass(frozen=True)
+class Extractor:
+    """One ``[extractors.<name>]`` table: a custom extractor that docsets bound to
+    ``<name>`` extract with. Passed to :meth:`Configuration.build` as
+    ``extractors={name: Extractor(...)}``. ``provider`` is the dotted path of a
+    ``dgml_core.ValueExtractor`` subclass; ``options`` are that class's own
+    fields, validated by its ``parse_config``; ``fallback`` (default true) runs
+    dgml's own pipeline when the extractor fails; ``max_concurrency`` (default 5)
+    bounds the default ``extract_many`` under ``--batch``. Reads
+    ``dgml_core.extractor.load_extractor_configs``."""
+
+    provider: str
+    fallback: bool | None = None
     max_concurrency: int | None = None
     options: Mapping[str, Any] = field(default_factory=dict)
 
@@ -311,7 +338,7 @@ class Generation:
 
     model: Model | None = None
     label_model: Model | None = None
-    thinking: str | None = None
+    thinking: ThinkingMode | None = None
     batch: bool | None = None
 
     def table(self) -> dict[str, Any]:
@@ -382,14 +409,25 @@ class Configuration:
         conversion: Conversion | None = None,
         generation: Generation | None = None,
         clustering: Clustering | None = None,
+        extractors: Mapping[str, Extractor] | None = None,
     ) -> Configuration:
         """Build from typed sections. A section left ``None`` is absent — the loaders
         already treat ``{}`` and absent alike. ``models.family`` is expanded into
-        tiers here, exactly as it is for a TOML layer."""
+        tiers here, exactly as it is for a TOML layer. ``extractors`` maps each
+        extractor's name (what a docset is bound to) to its table, rendered as
+        ``[extractors.<name>]``."""
         # Imported here: config.py imports storage.py, which names this module.
         from .config import _drop_none_values, _normalize_layer
 
         identity.require_complete()
+        layer: dict[str, Any] = {}
+        if extractors is not None:
+            # Nested one level deeper than the other sections, so its ``None``s
+            # are dropped here: ``_drop_none_values`` only reaches a section's keys.
+            layer[ConfigSection.EXTRACTORS.value] = {
+                name: {k: v for k, v in ext.table().items() if v is not None}
+                for name, ext in extractors.items()
+            }
         typed: dict[ConfigSection, Any] = {
             ConfigSection.MODELS: models,
             ConfigSection.GROUNDED: grounded,
@@ -402,7 +440,7 @@ class Configuration:
             ConfigSection.GENERATION: generation,
             ConfigSection.CLUSTERING: clustering,
         }
-        layer = {s.value: t.table() for s, t in typed.items() if t is not None}
+        layer.update({s.value: t.table() for s, t in typed.items() if t is not None})
         # A single layer: normalized for the same provider-key and family rules as a
         # TOML layer, then its explicit ``None``s dropped — there is no lower layer to
         # override.
