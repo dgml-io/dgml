@@ -1158,14 +1158,14 @@ def test_disabled_thinking_becomes_between_tools_on_sonnet_55() -> None:
     `between_tools` as its off switch, so a config that says "disabled" — the
     generation default — must reach it as `between_tools`."""
     kwargs = llm._build_completion_kwargs(
-        llm.LLMConfig(model="anthropic/claude-sonnet-5-5", thinking="disabled"),
+        llm.LLMConfig(model="anthropic/claude-sonnet-5-5", thinking=ThinkingMode.DISABLED),
         messages=[{"role": "user", "content": "hi"}],
     )
     assert kwargs["thinking"] == {"type": "between_tools"}
 
 
-@pytest.mark.parametrize("mode", ["disabled", "between_tools"])
-def test_thinking_off_becomes_lowest_effort_on_opus_55(mode: str) -> None:
+@pytest.mark.parametrize("mode", [ThinkingMode.DISABLED, ThinkingMode.BETWEEN_TOOLS])
+def test_thinking_off_becomes_lowest_effort_on_opus_55(mode: ThinkingMode) -> None:
     """Opus 5.5 rejects both off switches; adaptive thinking at the lowest
     effort is the nearest request it accepts."""
     kwargs = llm._build_completion_kwargs(
@@ -1178,7 +1178,7 @@ def test_thinking_off_becomes_lowest_effort_on_opus_55(mode: str) -> None:
 
 def test_adaptive_thinking_unchanged_on_opus_55() -> None:
     kwargs = llm._build_completion_kwargs(
-        llm.LLMConfig(model="anthropic/claude-opus-5-5", thinking="adaptive"),
+        llm.LLMConfig(model="anthropic/claude-opus-5-5", thinking=ThinkingMode.ADAPTIVE),
         messages=[{"role": "user", "content": "hi"}],
     )
     assert kwargs["thinking"] == {"type": "adaptive"}
@@ -1250,7 +1250,9 @@ def test_opus_55_lowest_effort_reaches_the_wire_as_adaptive_thinking(
 
     monkeypatch.setattr(HTTPHandler, "post", capture)
     kwargs = llm._build_completion_kwargs(
-        llm.LLMConfig(model="anthropic/claude-opus-5-5", api_key="k", thinking="disabled"),
+        llm.LLMConfig(
+            model="anthropic/claude-opus-5-5", api_key="k", thinking=ThinkingMode.DISABLED
+        ),
         messages=[{"role": "user", "content": "hi"}],
         tools=_TWO_TOOLS,
         tool_choice={"type": "function", "function": {"name": "submit"}},
