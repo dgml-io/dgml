@@ -171,6 +171,17 @@ OPENAI_REASONING_MODEL_PATTERNS = [
     r"/o[1-9]-",
 ]
 
+# The version in a GPT model name: ``gpt-5.6-terra`` → (5, 6), ``gpt-6-astra`` →
+# (6, None), ``gpt-5-2025-08-07`` → (5, None). The major version is one digit:
+# a name that runs two digits together is a dotless spelling of an older model
+# (``gpt-35-turbo`` is Azure OpenAI's name for gpt-3.5-turbo), not version 35,
+# so it has no version here. See openai_tools_need_responses().
+_GPT_VERSION_RE = re.compile(r"(?:^|/)gpt-(\d)(?!\d)(?:\.(\d+))?")
+
+# The model-name segment that tells litellm to send a chat call to the OpenAI
+# Responses API (``openai/responses/<model>``).
+_OPENAI_RESPONSES_SEGMENT = "responses/"
+
 # Matches the model ids litellm routes to OpenAI's own API: the ``openai/``
 # prefix, plus the bare families litellm accepts without one (``gpt-5.4``,
 # ``o4-mini``, …). Deliberately NOT matched: ``azure/``-prefixed deployments of
@@ -304,6 +315,53 @@ def is_openai_reasoning_model(model: str) -> bool:
     """
     m = model.lower()
     return any(re.search(p, m) for p in OPENAI_REASONING_MODEL_PATTERNS)
+
+
+def openai_tools_need_responses(model: str) -> bool:
+    """True for OpenAI models whose requests with tools ``/chat/completions``
+    rejects when they set no ``reasoning_effort``: gpt-5.6 and later, and
+    gpt-6 and later.
+
+    ``/chat/completions`` rejects function tools from a model that is
+    reasoning, and these models reason when the request sets no effort.
+    Earlier models are served there: gpt-5.4's default effort is none, and
+    gpt-5.5 does not reason on a request that carries tools and sets no
+    effort. Matched by version number rather than by a list of names, so a
+    new release in these families is covered the day it ships.
+    """
+    match = _GPT_VERSION_RE.search(model.lower())
+    if match is None:
+        return False
+    major = int(match.group(1))
+    minor = int(match.group(2)) if match.group(2) is not None else 0
+    return major >= 6 or (major == 5 and minor >= 6)
+
+
+def _openai_responses_wire_model(model: str) -> str:
+    """*model* as litellm must be given it to send the call to ``/responses``:
+    ``openai/responses/<name>``. An id that already says so is returned as is."""
+    prefix = "openai/"
+    bare = model[len(prefix) :] if model.lower().startswith(prefix) else model
+    if bare.lower().startswith(_OPENAI_RESPONSES_SEGMENT):
+        return model
+    return f"{prefix}{_OPENAI_RESPONSES_SEGMENT}{bare}"
+
+
+def routes_to_openai_responses(model: str, tools: list[dict[str, Any]] | None) -> bool:
+    """Whether dgml sends this request to the OpenAI Responses API itself.
+
+    litellm moves a chat call there on its own only when a gpt-5.4+ model gets
+    tools *and* a ``reasoning_effort``. A request with tools and no effort stays
+    on ``/chat/completions``, which rejects it for gpt-5.6 and later
+    (:func:`openai_tools_need_responses`) — document classification sends
+    exactly that. The rule holds at a custom ``api_base`` too: a gateway that
+    serves OpenAI's models answers the same way.
+
+    The request builder and the batch pre-flight
+    (:func:`dgml_core.batch.openai.responses_routed`) both ask this function,
+    so a request the builder sends to ``/responses`` is one batch mode refuses.
+    """
+    return bool(tools) and is_openai_model(model) and openai_tools_need_responses(model)
 
 
 def supports_assistant_prefill(model: str) -> bool:
@@ -774,10 +832,22 @@ def _build_completion_kwargs(
     ``thinking`` follows the same shape: sent only to Anthropic-routed
     models, and only when ``reasoning_effort`` did not already claim the
     field.
+
+    Endpoint rule: a request with tools for an OpenAI model from gpt-5.6 on
+    goes out under the name ``openai/responses/<model>``, which sends
+    it to ``/responses`` instead of ``/chat/completions`` (see
+    :func:`routes_to_openai_responses`). Only the name on the wire changes:
+    ``config.model`` stays as configured, and the model check and the
+    output-token ceiling below read that id, which litellm has metadata for.
     """
     _require_supported_model(config.model, config.api_base)
+    wire_model = (
+        _openai_responses_wire_model(config.model)
+        if routes_to_openai_responses(config.model, tools)
+        else config.model
+    )
     kwargs: dict[str, Any] = {
-        "model": config.model,
+        "model": wire_model,
         "messages": messages,
     }
     # Anthropic: never send temperature. Newer Claude models reject it
@@ -2059,7 +2129,9 @@ __all__ = [
     "is_gemini_model",
     "is_openai_model",
     "is_openai_reasoning_model",
+    "openai_tools_need_responses",
     "record_usage_for",
+    "routes_to_openai_responses",
     "steps_call",
     "steps_continued",
     "steps_with_refinement",

@@ -659,6 +659,13 @@ def _as_exception(error: BaseException) -> Exception:
     return error
 
 
+def classification_batch_request(model: str) -> dict[str, Any]:
+    """A representative classification request for ``assert_batchable``: tools
+    and no ``reasoning_effort``, the shape :func:`classify_steps` sends. Whether
+    an OpenAI model can batch depends on that shape, not on the model alone."""
+    return {"model": model, "tools": [_create_new_docset_tool()]}
+
+
 def classification_batch_executor(
     config: ClassificationConfig,
     *,

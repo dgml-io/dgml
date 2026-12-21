@@ -836,6 +836,246 @@ def test_is_openai_model_rejects_other_providers(model: str) -> None:
     assert llm.is_openai_model(model) is False
 
 
+# ---- Chat Completions or Responses: dgml picks the endpoint ----------------
+#
+# /chat/completions rejects function tools from a model that is reasoning.
+# litellm moves a call to /responses only when it carries tools AND a
+# reasoning_effort, so a request with tools and no effort (classification)
+# stays on /chat/completions and fails for gpt-5.6 and later, which reason on
+# such a request. gpt-5.5 does not reason on it and is served there.
+# The request builder sends those under ``openai/responses/<model>`` itself.
+
+_ROUTING_TOOLS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "assign",
+            "description": "Assign.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    }
+]
+_ROUTING_MESSAGES: list[dict[str, Any]] = [{"role": "user", "content": "hi"}]
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "openai/gpt-5.6-terra",
+        "openai/gpt-5.6-luna",
+        "gpt-5.6-terra",
+        "openai/gpt-5.10",
+        "openai/gpt-6-astra",
+        "openai/gpt-6.1-sol",
+        "openai/responses/gpt-5.6-terra",
+    ],
+)
+def test_openai_tools_need_responses_from_gpt_5_6(model: str) -> None:
+    assert llm.openai_tools_need_responses(model) is True
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "openai/gpt-5.5",
+        "openai/gpt-5.5-2026-04-23",
+        "openai/gpt-5.4",
+        "openai/gpt-5.4-mini",
+        "openai/gpt-5",
+        "openai/gpt-5-2025-08-07",
+        "openai/gpt-4o",
+        "openai/gpt-4.1",
+        # Dotless spellings of older models, as a gateway in front of Azure
+        # OpenAI names them: not versions 35, 41 and 56.
+        "openai/gpt-35-turbo",
+        "openai/gpt-35-turbo-16k",
+        "openai/gpt-41-mini",
+        "openai/gpt-56-terra",
+        "openai/o4-mini",
+        "anthropic/claude-sonnet-5",
+        "gemini/gemini-3.1-pro-preview",
+    ],
+)
+def test_openai_tools_need_responses_is_false_before_gpt_5_6(model: str) -> None:
+    assert llm.openai_tools_need_responses(model) is False
+
+
+@pytest.mark.parametrize("api_base", [None, "https://gateway.example/v1"])
+@pytest.mark.parametrize("effort", [None, "medium"])
+@pytest.mark.parametrize(
+    ("model", "wire"),
+    [
+        ("openai/gpt-5.6-terra", "openai/responses/gpt-5.6-terra"),
+        ("gpt-5.6-terra", "openai/responses/gpt-5.6-terra"),
+        ("openai/gpt-6-astra", "openai/responses/gpt-6-astra"),
+    ],
+)
+def test_tools_request_from_gpt_5_6_is_sent_to_responses(
+    model: str, wire: str, effort: str | None, api_base: str | None
+) -> None:
+    cfg = llm.LLMConfig(model=model, api_base=api_base, reasoning_effort=effort)
+    kwargs = llm._build_completion_kwargs(
+        cfg, messages=_ROUTING_MESSAGES, tools=_ROUTING_TOOLS, tool_choice="required"
+    )
+    assert kwargs["model"] == wire
+    # Only the name on the wire changes: the configured id is what the model
+    # check, the output-token ceiling, pricing and usage rows keep reading.
+    assert cfg.model == model
+
+
+@pytest.mark.parametrize(
+    ("model", "tools"),
+    [
+        # No tools: /chat/completions serves it, and it can still batch.
+        ("openai/gpt-5.6-terra", None),
+        ("openai/gpt-5.6-terra", []),
+        ("openai/gpt-6-astra", None),
+        # Before gpt-5.6, tools with no effort work on /chat/completions.
+        ("openai/gpt-5.5", _ROUTING_TOOLS),
+        ("openai/gpt-5.4", _ROUTING_TOOLS),
+        ("openai/gpt-5.4-mini", _ROUTING_TOOLS),
+        ("openai/gpt-4o", _ROUTING_TOOLS),
+        # Not OpenAI's API.
+        ("anthropic/claude-sonnet-5", _ROUTING_TOOLS),
+        ("gemini/gemini-3.1-pro-preview", _ROUTING_TOOLS),
+    ],
+)
+def test_other_requests_keep_the_configured_model_name(
+    model: str, tools: list[dict[str, Any]] | None
+) -> None:
+    kwargs = llm._build_completion_kwargs(
+        llm.LLMConfig(model=model), messages=_ROUTING_MESSAGES, tools=tools
+    )
+    assert kwargs["model"] == model
+
+
+def test_azure_deployment_is_not_routed_to_responses() -> None:
+    # Azure OpenAI is a different endpoint; nothing here is validated against it.
+    cfg = llm.LLMConfig(model="azure/gpt-5.6-terra", api_base="https://x.openai.azure.com")
+    kwargs = llm._build_completion_kwargs(cfg, messages=_ROUTING_MESSAGES, tools=_ROUTING_TOOLS)
+    assert kwargs["model"] == "azure/gpt-5.6-terra"
+
+
+def test_model_already_named_for_responses_is_left_as_is() -> None:
+    cfg = llm.LLMConfig(
+        model="openai/responses/gpt-5.6-terra", api_base="https://gateway.example/v1"
+    )
+    kwargs = llm._build_completion_kwargs(cfg, messages=_ROUTING_MESSAGES, tools=_ROUTING_TOOLS)
+    assert kwargs["model"] == "openai/responses/gpt-5.6-terra"
+
+
+def test_routed_request_keeps_the_models_output_ceiling(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The ceiling is read from the configured id, which litellm has metadata
+    for; the wire name has none."""
+    model = "openai/gpt-5.6-terra"
+    real_info = litellm.get_model_info
+
+    def fake_info(name: str, *args: Any, **kwargs: Any) -> Any:
+        info = real_info(name, *args, **kwargs)
+        return {**info, "max_output_tokens": 64000} if name == model else info
+
+    monkeypatch.setattr(litellm, "get_model_info", fake_info)
+    kwargs = llm._build_completion_kwargs(
+        llm.LLMConfig(model=model, max_tokens=None, max_completion_tokens=128000),
+        messages=_ROUTING_MESSAGES,
+        tools=_ROUTING_TOOLS,
+    )
+    assert kwargs["model"] == "openai/responses/gpt-5.6-terra"
+    assert kwargs["max_completion_tokens"] == 64000
+
+
+@pytest.fixture
+def openai_endpoint(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Answer every HTTP request with a tool call in the shape its endpoint
+    returns, and record the URL. Nothing reaches the network."""
+    import httpx
+
+    urls: list[str] = []
+    responses_reply = {
+        "id": "resp_1",
+        "object": "response",
+        "created_at": 1,
+        "model": "gpt-5.6-terra",
+        "status": "completed",
+        "output": [
+            {
+                "id": "fc_1",
+                "type": "function_call",
+                "call_id": "call_1",
+                "name": "assign",
+                "arguments": "{}",
+                "status": "completed",
+            }
+        ],
+        "usage": {
+            "input_tokens": 9,
+            "input_tokens_details": {"cached_tokens": 0},
+            "output_tokens": 4,
+            "output_tokens_details": {"reasoning_tokens": 0},
+            "total_tokens": 13,
+        },
+    }
+    chat_reply = {
+        "id": "chatcmpl-1",
+        "object": "chat.completion",
+        "created": 0,
+        "model": "gpt-5.4",
+        "choices": [
+            {
+                "index": 0,
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {"name": "assign", "arguments": "{}"},
+                        }
+                    ],
+                },
+            }
+        ],
+        "usage": {"prompt_tokens": 9, "completion_tokens": 4, "total_tokens": 13},
+    }
+
+    def handle(self: Any, request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        urls.append(url)
+        reply = responses_reply if url.endswith("/responses") else chat_reply
+        return httpx.Response(200, json=reply, request=request)
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", handle)
+    return urls
+
+
+@pytest.mark.parametrize(
+    ("model", "api_base", "url"),
+    [
+        ("openai/gpt-5.6-terra", None, "https://api.openai.com/v1/responses"),
+        (
+            "openai/gpt-5.6-terra",
+            "https://gateway.example/v1/region",
+            "https://gateway.example/v1/region/responses",
+        ),
+        ("openai/gpt-5.4", None, "https://api.openai.com/v1/chat/completions"),
+    ],
+)
+def test_tools_call_without_effort_reaches_the_expected_endpoint(
+    model: str, api_base: str | None, url: str, openai_endpoint: list[str]
+) -> None:
+    """The classification shape (tools, no reasoning_effort) end to end through
+    litellm: the endpoint it is sent to, and the tool call read back."""
+    cfg = llm.LLMConfig(model=model, api_key="sk-test", api_base=api_base, max_tokens=None)
+    result = llm.call_with_tools(
+        cfg, messages=_ROUTING_MESSAGES, tools=_ROUTING_TOOLS, tool_choice="required"
+    )
+    assert openai_endpoint == [url]
+    assert [call.function.name for call in result.tool_calls] == ["assign"]
+    assert result.usage["prompt_tokens"] == 9
+
+
 def test_prefill_supported_on_anthropic_but_not_openai_or_gemini() -> None:
     assert llm.supports_assistant_prefill("anthropic/claude-sonnet-4-6") is True
     # Gemini refuses a trailing model turn outright ("Requests ending with a

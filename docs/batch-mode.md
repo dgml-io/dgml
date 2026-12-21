@@ -60,7 +60,16 @@ uses the configured `grounded.values_reasoning_effort` (or `--values-effort`)
 for the value-extraction request; `default` sends no effort there, but location
 grounding always sends its own, so gpt-5.4+ extraction is refused either way
 (the error then names stage `extraction.locations`, or `extract.locations` under
-`docset run`). Use a chat-mode model
+`docset run`).
+
+From gpt-5.6 on, every request that carries tools goes to the Responses API,
+with or without a reasoning effort: dgml sends it there itself, because Chat
+Completions rejects it. So classification (`file add --batch`), schema
+generation and value extraction cannot batch on gpt-5.6 or later, whatever
+`grounded.values_reasoning_effort` says. Transcription, labeling and links
+carry no tools and can still batch on those models.
+
+Use a chat-mode model
 for those stages, or run without `--batch`. For example:
 
 ```text
