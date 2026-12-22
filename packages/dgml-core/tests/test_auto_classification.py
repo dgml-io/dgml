@@ -170,6 +170,24 @@ def test_an_existing_file_is_reported_not_classified(tmp_path: Path) -> None:
     }
 
 
+def test_prepare_rejects_a_model_whose_classification_request_cannot_batch(
+    tmp_path: Path,
+) -> None:
+    """gpt-5.6 has a batch backend, but classification sends tools, which dgml
+    sends to the Responses API for that model: refused before any file is added."""
+    ws = _ws(tmp_path / "ws")
+    _seed_many(ws, 1)
+    with pytest.raises(
+        BatchUnavailable,
+        match=r"stage 'classification' \(model 'openai/gpt-5.6-terra'\).* with tools",
+    ):
+        prepare_bulk_classify(
+            ws,
+            config=ClassificationConfig(model="openai/gpt-5.6-terra"),
+            docsets=DocSetStore(ws).list_all(),
+        )
+
+
 def test_prepare_rejects_a_model_with_no_batch_backend(tmp_path: Path) -> None:
     ws = _ws(tmp_path / "ws")
     _seed_many(ws, 1)

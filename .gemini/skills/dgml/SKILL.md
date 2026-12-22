@@ -583,7 +583,8 @@ labeling half of the bill; the payload's `batch.stages.label.mode` says which
 ran (`all-at-once`, `per-document` or `sync`). Only `anthropic/`, `gemini/`
 and `openai/` models have a batch backend; any other model, and an OpenAI
 model litellm serves through the Responses API (`gpt-5-pro`, `o3-pro`,
-`codex`; gpt-5.4+ for schema generation and extraction), fails fast with
+`codex`; gpt-5.4+ for schema generation and extraction; gpt-5.6+ for
+classification too), fails fast with
 `BATCH_UNAVAILABLE`, naming the stage, before spending anything. The
 payload's `batch.stages` block reports what each stage did,
 including `cost_usd`, `standard_cost_usd` and `saved_usd`, so you can report

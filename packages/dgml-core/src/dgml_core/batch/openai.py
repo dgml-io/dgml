@@ -82,6 +82,7 @@ from dgml_core.batch.types import (
     ItemErrorKind,
 )
 from dgml_core.errors import BatchUnavailable
+from dgml_core.llm import routes_to_openai_responses
 
 PROVIDER = "openai"
 ENDPOINT = "/v1/chat/completions"
@@ -157,11 +158,14 @@ def _responses_unavailable(what: str) -> BatchUnavailable:
 
 
 def responses_routed(kwargs: Mapping[str, Any]) -> bool:
-    """Whether litellm serves a chat call with these ``kwargs`` through the
-    Responses API instead of Chat Completions — the one rule behind every
-    Responses-API refusal (pre-flight, backend resolve, encode).
+    """Whether a chat call with these ``kwargs`` goes to the Responses API
+    instead of Chat Completions — the one rule behind every Responses-API
+    refusal (pre-flight, backend resolve, encode).
 
-    It is litellm's own bridge check, fed the fields that decide it: the model
+    Two things send a call there. dgml's own endpoint rule
+    (:func:`dgml_core.llm.routes_to_openai_responses`): a request with tools
+    for gpt-5.6 or later, whether or not it sets a ``reasoning_effort``. And
+    litellm's bridge check, fed the fields that decide it: the model
     (cost-map mode ``responses`` — gpt-5-pro, o3-pro, the codex models — a
     ``responses/`` or ``openai/responses/`` model, or
     ``litellm.route_all_chat_openai_to_responses``),
@@ -171,6 +175,8 @@ def responses_routed(kwargs: Mapping[str, Any]) -> bool:
     model = kwargs.get("model")
     if not isinstance(model, str):
         return False
+    if routes_to_openai_responses(model, kwargs.get("tools") or None):
+        return True
     try:
         from litellm.main import responses_api_bridge_check
 
@@ -195,11 +201,26 @@ def refuse_responses_routed(kwargs: Mapping[str, Any]) -> None:
     if not responses_routed(kwargs):
         return
     model = kwargs.get("model")
+    if isinstance(model, str) and routes_to_openai_responses(model, kwargs.get("tools") or None):
+        # At encode the request already carries the name dgml's rule gave it
+        # (``openai/responses/<model>``); the message names the model without it.
+        raise _responses_unavailable(
+            f"requests to {_without_responses_segment(model)!r} with tools (this stage sends them)"
+        )
     if responses_routed({"model": model}):
         raise _responses_unavailable(f"model {model!r}")
     raise _responses_unavailable(
         f"requests to {model!r} with tools and reasoning_effort (this stage sends both)"
     )
+
+
+def _without_responses_segment(model: str) -> str:
+    """*model* without the ``responses/`` segment that sends it to the
+    Responses API: ``openai/responses/gpt-5.6-terra`` → ``openai/gpt-5.6-terra``."""
+    for prefix in (f"{PROVIDER}/responses/", "responses/"):
+        if model.startswith(prefix):
+            return f"{PROVIDER}/{model[len(prefix) :]}"
+    return model
 
 
 def refuse_responses_only_model(model: str) -> None:
@@ -212,8 +233,9 @@ def encode_body(kwargs: dict[str, Any], *, api_key: str | None = None) -> dict[s
     """The chat-completions body the sync litellm path would send for ``kwargs``
     (captured from that path, never re-assembled; see the module docstring).
 
-    A request litellm routes to the Responses API instead (a responses-only
-    model, or gpt-5.4+ with tools and ``reasoning_effort``) raises
+    A request that goes to the Responses API instead (a responses-only
+    model, gpt-5.4+ with tools and ``reasoning_effort``, or gpt-5.6+ with
+    tools) raises
     :class:`BatchUnavailable`: nothing is sent, and it must not silently run
     at full price either. The rule is :func:`responses_routed` (the same one
     the pre-flight applies); the capture refusing any ``/v1/responses`` URL

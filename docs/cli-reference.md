@@ -2334,7 +2334,9 @@ go out depends on the mode:
 otherwise: classification is what a directory add batches). It is also refused
 for a single-file add, and with `BATCH_UNAVAILABLE` when the classification
 model (or the values model, when a DocSet already has an extraction schema) has
-no batch backend — in every case before any file is added. Anthropic and
+no batch backend, or is an OpenAI model from gpt-5.6 on (its classification
+request goes to the Responses API, see [batch-mode.md](batch-mode.md#providers))
+— in every case before any file is added. Anthropic and
 Gemini models have one, so an `anthropic_google` workspace (Gemini light tier)
 classifies in batch too. Ingest itself
 (including `--text-mode hybrid`'s optional LLM merge, see below) stays

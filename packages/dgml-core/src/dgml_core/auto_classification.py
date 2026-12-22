@@ -304,11 +304,14 @@ def prepare_bulk_classify(
     are bound to it.
     """
     from dgml_core.batch import StageRequest, assert_batchable
-    from dgml_core.classification import classification_batch_executor
+    from dgml_core.classification import (
+        classification_batch_executor,
+        classification_batch_request,
+    )
     from dgml_core.errors import BatchUnavailable
 
     state = BulkClassifyBatch()
-    models: dict[str, StageRequest] = {"classification": config.model}
+    models: dict[str, StageRequest] = {"classification": classification_batch_request(config.model)}
     doc_store = DocSetStore(ws)
     schema_docsets = [ds.id for ds in docsets if doc_store.has_schema(ds.id)]
     needs_values = False

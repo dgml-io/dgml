@@ -3277,8 +3277,9 @@ def _phase3_llm_config(
 # ``assert_batchable`` refuses a stage whose requests a batch backend could
 # never serve, and for some models that depends on the request's shape, not
 # just its model: litellm bridges an OpenAI gpt-5.4+ call carrying tools AND
-# reasoning_effort to the Responses API, which batch mode cannot encode. Both
-# stages below always send both, so the pre-flight is given that shape (from
+# reasoning_effort to the Responses API, which batch mode cannot encode, and
+# dgml sends a gpt-5.6+ call carrying tools there whatever its effort. The
+# stages below always send tools, so the pre-flight is given that shape (from
 # the same configs and tools the stages use) rather than a bare model id.
 
 

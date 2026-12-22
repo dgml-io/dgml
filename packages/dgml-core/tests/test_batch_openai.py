@@ -1680,6 +1680,92 @@ def test_preflight_default_effort_unroutes_phase1_but_not_phase3(
     assert network_attempts == []
 
 
+# dgml's own endpoint rule (llm.routes_to_openai_responses) sends a request with
+# tools to /v1/responses for gpt-5.6 and later, effort or not. Classification
+# sends exactly that, so its pre-flight is given the request, not the model id.
+
+
+@pytest.mark.parametrize("model", ["openai/gpt-5.6-terra", "gpt-5.6-terra", "openai/gpt-6-astra"])
+def test_preflight_refuses_classification_from_gpt_5_6(
+    model: str, network_attempts: list[str]
+) -> None:
+    from dgml_core.batch import assert_batchable
+    from dgml_core.classification import classification_batch_request
+    from dgml_core.errors import BatchUnavailable
+
+    request = classification_batch_request(model)
+    assert request["tools"] and "reasoning_effort" not in request
+    assert ob.responses_routed(request)
+    # The refusal names the configured model, not ``openai/responses/<model>``.
+    with pytest.raises(BatchUnavailable) as excinfo:
+        assert_batchable({"classification": request})
+    message = str(excinfo.value)
+    assert message.startswith(f"stage 'classification' (model {model!r}): ")
+    assert f"requests to {model!r} with tools" in message
+    assert "Responses API" in message
+    assert "responses/" not in message
+    # The same model without tools stays on Chat Completions and can batch.
+    assert_batchable({"transcribe": model})
+    assert network_attempts == []
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "openai/gpt-5.5",
+        "openai/gpt-5.4",
+        "openai/gpt-4o",
+        "anthropic/claude-opus-4-7",
+        "gemini/gemini-2.5-flash",
+    ],
+)
+def test_preflight_allows_classification_before_gpt_5_6(
+    model: str, network_attempts: list[str]
+) -> None:
+    from dgml_core.batch import assert_batchable
+    from dgml_core.classification import classification_batch_request
+
+    assert_batchable({"classification": classification_batch_request(model)})
+    assert network_attempts == []
+
+
+def test_preflight_refuses_default_effort_extraction_from_gpt_5_6(
+    network_attempts: list[str],
+) -> None:
+    """``"default"`` sends no reasoning effort, which keeps gpt-5.4's phase 1
+    on Chat Completions; from gpt-5.6 the tools alone send it to /v1/responses,
+    so phase 1 is refused by name."""
+    from dgml_core.batch import assert_batchable
+    from dgml_core.errors import BatchUnavailable
+    from dgml_core.grounded import values_batch_request, values_batch_stages
+
+    request = values_batch_request("openai/gpt-5.6-terra", None)
+    assert "reasoning_effort" not in request
+    assert ob.responses_routed(request)
+    with pytest.raises(BatchUnavailable, match=r"stage 'extraction' .*with tools.*Responses API"):
+        assert_batchable(values_batch_stages("openai/gpt-5.6-terra", None))
+    assert network_attempts == []
+
+
+def test_encode_refuses_the_request_the_builder_sends_to_responses(
+    network_attempts: list[str],
+) -> None:
+    """The request builder and the batch refusal share one rule: what the
+    builder renames for /v1/responses, encode refuses, naming the model
+    without the ``responses/`` segment."""
+    from dgml_core.errors import BatchUnavailable
+
+    cfg = llm.LLMConfig(model="openai/gpt-5.6-terra", api_key="sk-x")
+    kwargs = llm._build_completion_kwargs(
+        cfg, messages=[{"role": "user", "content": "hi"}], tools=_TOOLS, tool_choice="required"
+    )
+    assert kwargs["model"] == "openai/responses/gpt-5.6-terra"
+    backend = ob.OpenAIBatchBackend(BackendConfig(model=cfg.model, api_key="sk-x"))
+    with pytest.raises(BatchUnavailable, match=r"requests to 'openai/gpt-5.6-terra' with tools"):
+        backend.encode(BatchRequest("r1", kwargs))
+    assert network_attempts == []
+
+
 def test_preflight_and_encode_share_one_rule(network_attempts: list[str]) -> None:
     """Every bridged shape the encode path refuses, the pre-flight refuses."""
     from dgml_core.batch import assert_batchable
